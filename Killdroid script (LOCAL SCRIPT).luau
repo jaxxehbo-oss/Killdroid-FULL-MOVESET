@@ -31,8 +31,19 @@ local SOUNDS = {
 	Explosion = "",
 }
 
+---------------- ANIMATIONS (replicates via Animator to other players)
+local ANIMATIONS = {
+	Idle = "rbxassetid://138078953460706",
+	WalkRun = "rbxassetid://113171690266529",
+	Eject = "rbxassetid://92967145033754",
+	Detonate = "rbxassetid://98891611261557",
+	MidFlight = "rbxassetid://82882451878332",
+	FlightStart = "rbxassetid://114630408750358",
+}
+
 local COOLDOWN = { Eject = 2.5, Flight = 20, Deploy = 15, Detonate = 25 }
 local BLAST_RADIUS = 10
+local ROCKET_SPEED = 135
 local ROCKET_ROTATION = CFrame.Angles(0, math.rad(90), 0)
 local ROCKET_MESH_ID = "124992055962418"
 local ROCKET_TEXTURE_ID = ""
@@ -74,6 +85,11 @@ local cinemaGui, normalFov = nil, nil
 local safePositionCFrame = nil
 local lastFlingRecover = 0
 
+-- Loaded AnimationTracks per character
+local loadedTracks = {}
+local currentLocomotionTrack = nil
+local detonateTrack = nil
+
 local WALKFLING_DIRS = {
 	Vector3.new(1, 0.4, 0),
 	Vector3.new(-1, 0.4, 0),
@@ -96,6 +112,120 @@ local function body()
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	if hum and root and hum.Health > 0 then
 		return char, hum, root
+	end
+end
+
+---------------- ANIMATOR MANAGEMENT
+local function getAnimator(char)
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then return nil end
+	local animator = hum:FindFirstChildOfClass("Animator")
+	if not animator then
+		animator = Instance.new("Animator")
+		animator.Parent = hum
+	end
+	return animator
+end
+
+local function loadCharacterAnimations(char)
+	table.clear(loadedTracks)
+	currentLocomotionTrack = nil
+	detonateTrack = nil
+
+	local animator = getAnimator(char)
+	if not animator then
+		warn("Killdroid: No Animator found on Humanoid")
+		return
+	end
+
+	for key, assetId in ANIMATIONS do
+		if assetId and assetId ~= "" then
+			local anim = Instance.new("Animation")
+			anim.AnimationId = assetId
+			local ok, track = pcall(function()
+				return animator:LoadAnimation(anim)
+			end)
+			anim:Destroy()
+			if ok and track then
+				if key == "Idle" or key == "WalkRun" then
+					track.Priority = Enum.AnimationPriority.Action
+					track.Looped = true
+				elseif key == "FlightStart" then
+					track.Priority = Enum.AnimationPriority.Action4
+					track.Looped = false
+				elseif key == "MidFlight" or key == "Detonate" then
+					track.Priority = Enum.AnimationPriority.Action4
+					track.Looped = true
+				elseif key == "Eject" then
+					track.Priority = Enum.AnimationPriority.Action4
+					track.Looped = false
+				end
+				loadedTracks[key] = track
+			else
+				warn("Killdroid: Failed to load animation", key, assetId, track)
+			end
+		end
+	end
+end
+
+local function stopTrack(track, fadeTime)
+	if track and track.IsPlaying then
+		track:Stop(fadeTime or 0.1)
+	end
+end
+
+local function setLocomotion(desiredKey)
+	if not isEnabled() or flight ~= nil or isDetonating or isTeleporting then
+		if currentLocomotionTrack and currentLocomotionTrack.IsPlaying then
+			currentLocomotionTrack:Stop(0.1)
+		end
+		currentLocomotionTrack = nil
+		return
+	end
+
+	local nextTrack = desiredKey and loadedTracks[desiredKey] or nil
+	if nextTrack == currentLocomotionTrack then
+		if nextTrack and not nextTrack.IsPlaying then
+			nextTrack:Play(0.12)
+		end
+		return
+	end
+
+	if currentLocomotionTrack and currentLocomotionTrack.IsPlaying then
+		currentLocomotionTrack:Stop(0.12)
+	end
+	currentLocomotionTrack = nextTrack
+	if nextTrack and not nextTrack.IsPlaying then
+		nextTrack:Play(0.12)
+	end
+end
+
+local function playOneShotAnimation(key, speed)
+	local track = loadedTracks[key]
+	if not track then return end
+	track:Stop(0.05)
+	track:Play(0.08)
+	track:AdjustSpeed(speed or 1)
+	return track
+end
+
+local function startDetonateAnimation()
+	local track = loadedTracks.Detonate
+	if not track then return end
+	detonateTrack = track
+	track:Stop(0.05)
+	track:Play(0.1)
+	track:AdjustSpeed(1)
+	return track
+end
+
+local function stopDetonateAnimation()
+	if detonateTrack then
+		detonateTrack:AdjustSpeed(1)
+		if detonateTrack.IsPlaying then
+			detonateTrack:Stop(0.1)
+		end
+		detonateTrack = nil
 	end
 end
 
@@ -262,13 +392,11 @@ local function strike(model, returnCFrame, power, lingerTime)
 		local rawDir = WALKFLING_DIRS[(stepIndex - 1) % #WALKFLING_DIRS + 1]
 		local dir = rawDir.Magnitude > 0 and rawDir.Unit or Vector3.new(0, 1, 0)
 
-		-- Position right on/around the target's live spot while applying extreme walkfling velocity
 		local microOffset = dir * 1.15
 		root.CFrame = CFrame.new(target.Position + microOffset) * CFrame.Angles(stepIndex * 1.3, stepIndex * 2.1, stepIndex * 0.7)
 		root.AssemblyLinearVelocity = dir * (WALKFLING_SPEED * mult)
 		root.AssemblyAngularVelocity = Vector3.new(WALKFLING_SPIN, WALKFLING_SPIN, WALKFLING_SPIN) * mult
 
-		-- Check if the target got flung away
 		local targetSpeed = target.AssemblyLinearVelocity.Magnitude
 		local movedFar = (target.Position - initialTargetPos).Magnitude > 22
 		if elapsed > 0.08 and (targetSpeed >= TARGET_FLUNG_SPEED or movedFar) then
@@ -283,7 +411,6 @@ local function strike(model, returnCFrame, power, lingerTime)
 		elapsed += dt
 	end
 
-	-- Restore collisions and clear walkfling velocities immediately on return
 	for part, canCollide in prevCanCollide do
 		if part.Parent then
 			part.CanCollide = canCollide
@@ -313,10 +440,41 @@ local function strike(model, returnCFrame, power, lingerTime)
 end
 
 ---------------- LOCAL ROCKETS
-local function fireRocket(origin, direction, ignore, returnCFrame, volley)
+local function attachRocketTrail(rocket, color)
+	local att0 = Instance.new("Attachment")
+	att0.Position = Vector3.new(0, 0, 0.85)
+	att0.Parent = rocket
+
+	local att1 = Instance.new("Attachment")
+	att1.Position = Vector3.new(0, 0, -0.85)
+	att1.Parent = rocket
+
+	local trail = Instance.new("Trail")
+	trail.Attachment0 = att0
+	trail.Attachment1 = att1
+	trail.Lifetime = 0.28
+	trail.MinLength = 0.05
+	trail.LightEmission = 0.85
+	trail.FaceCamera = true
+	trail.WidthScale = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 1),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	trail.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.15),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	trail.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, color),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 210, 90)),
+	})
+	trail.Parent = rocket
+end
+
+local function fireRocket(origin, direction, ignore, returnCFrame, volley, trailColor)
 	local rocket = Instance.new("Part")
 	rocket.Size = Vector3.new(0.6, 0.6, 2)
-	rocket.Color = Color3.fromRGB(255, 80, 40)
+	rocket.Color = trailColor or Color3.fromRGB(255, 80, 40)
 	rocket.Material = Enum.Material.Neon
 
 	local turn = CFrame.identity
@@ -328,12 +486,13 @@ local function fireRocket(origin, direction, ignore, returnCFrame, volley)
 		mesh.Scale = ROCKET_SCALE
 		mesh.Parent = rocket
 		rocket.Material = Enum.Material.Plastic
-		rocket.Color = Color3.fromRGB(255, 0, 0)
+		rocket.Color = trailColor or Color3.fromRGB(255, 0, 0)
 		turn = ROCKET_ROTATION
 	end
 
 	rocket.Anchored, rocket.CanCollide, rocket.CanQuery, rocket.CanTouch = true, false, false, false
 	rocket.CFrame = CFrame.lookAt(origin, origin + direction) * turn
+	attachRocketTrail(rocket, trailColor or Color3.fromRGB(255, 70, 30))
 	rocket.Parent = workspace
 
 	local params = RaycastParams.new()
@@ -344,7 +503,7 @@ local function fireRocket(origin, direction, ignore, returnCFrame, volley)
 	local life, connection = 0, nil
 	connection = RunService.Heartbeat:Connect(function(dt)
 		life += dt
-		local step = direction * 90 * dt
+		local step = direction * ROCKET_SPEED * dt
 		local hit = workspace:Spherecast(rocket.Position, 1, step, params)
 		if not hit and life < 4 then
 			rocket.CFrame += step
@@ -353,7 +512,13 @@ local function fireRocket(origin, direction, ignore, returnCFrame, volley)
 		connection:Disconnect()
 
 		local position = hit and hit.Position or rocket.Position
-		rocket:Destroy()
+		for _, child in rocket:GetChildren() do
+			if child:IsA("Trail") then
+				child.Enabled = false
+			end
+		end
+		Debris:AddItem(rocket, 0.35)
+		rocket.Transparency = 1
 		boom(position, BLAST_RADIUS)
 
 		local targets = {}
@@ -525,6 +690,15 @@ local function startFlight()
 	params.FilterDescendantsInstances = { char, killbotFolder }
 	params.RespectCanCollide = true
 
+	local startTrack = loadedTracks.FlightStart
+	local midTrack = loadedTracks.MidFlight
+	local midStarted = false
+
+	if startTrack then
+		startTrack:Stop(0.05)
+		startTrack:Play(0.08)
+	end
+
 	local t, connection = 0, nil
 	local marker, spinner = makeCrosshair()
 	local function stop()
@@ -532,6 +706,8 @@ local function startFlight()
 			connection:Disconnect()
 			connection = nil
 		end
+		stopTrack(startTrack, 0.1)
+		stopTrack(midTrack, 0.12)
 		if align.Parent then align:Destroy() end
 		if marker.Parent then marker:Destroy() end
 		if lift.Parent then lift:Destroy() end
@@ -551,6 +727,15 @@ local function startFlight()
 		end
 		t += dt
 		local vertical, move = 0, Vector3.zero
+
+		if t >= 1.2 and not midStarted then
+			midStarted = true
+			stopTrack(startTrack, 0.15)
+			if midTrack and not midTrack.IsPlaying then
+				midTrack:Play(0.15)
+			end
+		end
+
 		if t > 1 then
 			hum.PlatformStand = true
 			local look = workspace.CurrentCamera.CFrame
@@ -615,6 +800,7 @@ local readyAt = {}
 function abilities.Eject(aim)
 	local char, hum, root = body()
 	if not char or typeof(aim) ~= "Vector3" or aim ~= aim then return end
+	playOneShotAnimation("Eject", 1)
 	playSound("Eject", root)
 	if not flight then
 		slowUntil = os.clock() + 0.5
@@ -627,7 +813,7 @@ function abilities.Eject(aim)
 	local side = root.CFrame.RightVector * 0.8
 	local volley = {}
 	for _, offset in { -side, side } do
-		fireRocket(origin + offset, direction, { char, killbotFolder }, root.CFrame, volley)
+		fireRocket(origin + offset, direction, { char, killbotFolder }, root.CFrame, volley, Color3.fromRGB(255, 65, 35))
 	end
 end
 
@@ -714,7 +900,7 @@ function abilities.Deploy()
 				local currentChar, _, currentRoot = body()
 				local returnSpot = currentRoot and currentRoot.CFrame
 				if currentChar then
-					fireRocket(bot.Position + direction * 2, direction, { killbotFolder, currentChar }, returnSpot)
+					fireRocket(bot.Position + direction * 2, direction, { killbotFolder, currentChar }, returnSpot, nil, bot.Color)
 				end
 				task.wait(3)
 			else
@@ -743,16 +929,28 @@ function abilities.Detonate()
 
 	warningSymbol(root, 10, 6)
 	local warning = playSound("Warning", root)
-	task.wait(10)
 
-	if player.Character ~= char or hum.Health <= 0 then
-		if warning then
-			warning:Destroy()
+	local track = startDetonateAnimation()
+	local spinDuration = 10
+	local spinStart = os.clock()
+	while os.clock() - spinStart < spinDuration do
+		if player.Character ~= char or hum.Health <= 0 then
+			if warning then
+				warning:Destroy()
+			end
+			stopDetonateAnimation()
+			isDetonating = false
+			endCinema()
+			return
 		end
-		isDetonating = false
-		endCinema()
-		return
+		local progress = math.clamp((os.clock() - spinStart) / spinDuration, 0, 1)
+		if track and track.IsPlaying then
+			track:AdjustSpeed(1 + (progress ^ 2) * 7)
+		end
+		RunService.Heartbeat:Wait()
 	end
+
+	stopDetonateAnimation()
 
 	local center = root.Position
 	endCinema()
@@ -893,12 +1091,19 @@ end, true, Enum.KeyCode.LeftShift)
 ContextActionService:SetTitle("Sprint", "Sprint")
 
 RunService.Heartbeat:Connect(function()
-	local _, hum = body()
+	local _, hum, root = body()
 	if not hum or not isEnabled() then return end
+
 	if os.clock() < slowUntil then
 		hum.WalkSpeed = WALK_SPEED * 0.3
 	else
 		hum.WalkSpeed = sprinting and SPRINT_SPEED or WALK_SPEED
+	end
+
+	if root then
+		local horizSpeed = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z).Magnitude
+		local moving = hum.MoveDirection.Magnitude > 0.05 or horizSpeed > 1.5
+		setLocomotion(moving and "WalkRun" or "Idle")
 	end
 end)
 
@@ -910,11 +1115,14 @@ player.CharacterAdded:Connect(function(char)
 	if flight then
 		flight()
 	end
+	stopDetonateAnimation()
 	endCinema()
+	loadCharacterAnimations(char)
 	task.spawn(movementSounds, char)
 end)
 
 if player.Character then
+	loadCharacterAnimations(player.Character)
 	task.spawn(movementSounds, player.Character)
 end
 
