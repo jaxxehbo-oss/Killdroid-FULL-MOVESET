@@ -39,17 +39,15 @@ local ROCKET_TEXTURE_ID = ""
 local ROCKET_SCALE = Vector3.new(0.2, 0.2, 0.2)
 local WELD_TEXTURE = ""
 
--- Teleport & fling tuning
-local TELEPORT_LINGER_TIME = 0.65    -- how long you stay on the target before flinging
-local TELEPORT_RETURN_DELAY = 0.35   -- how long you stay after flinging before snapping back
-local FLING_HORIZONTAL_SPEED = 140
-local FLING_UPWARD_SPEED = 105
-local FLING_SPIN = Vector3.new(18, 12, 18)
+-- Teleport & physics-fling tuning
+local TELEPORT_LINGER_TIME = 0.85    -- total time you stick to & spin on the target
+local FLING_ANGULAR_SPEED = Vector3.new(99999, 99999, 99999) -- extreme spin to transfer physics momentum
+local TARGET_FLUNG_SPEED = 75        -- stop early if the target is already launched fast
 
 -- Self-fling detection & snap-back tuning
-local FLING_DETECT_SPEED = 85        -- speed threshold that counts as being flung
-local FLING_DETECT_SPIN = 25         -- angular velocity threshold that counts as being flung
-local FLING_RECOVER_COOLDOWN = 0.35  -- prevents rapid re-trigger loops right after snapping back
+local FLING_DETECT_SPEED = 85
+local FLING_DETECT_SPIN = 25
+local FLING_RECOVER_COOLDOWN = 0.35
 
 local FLIGHT_SPEED = 22
 local RISE_SPEED = 35
@@ -155,7 +153,7 @@ local function movementSounds(char)
 	end
 end
 
----------------- LOCAL VISUALS, PHYSICS FLING & TELEPORT STRIKE
+---------------- LOCAL VISUALS & STICKY PHYSICS-FLING TELEPORT
 local function warningSymbol(root, duration, size)
 	local char = root.Parent
 	local torso = char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")) or root
@@ -210,64 +208,104 @@ local function boom(position, radius)
 	end
 end
 
--- Uses physics velocity & angular impulse to fling a hit target
-local function flingTarget(model, fromPosition, power)
-	local hum = model and model:FindFirstChildOfClass("Humanoid")
-	local root = model and model:FindFirstChild("HumanoidRootPart")
-	if not hum or not root or hum.Health <= 0 then return end
-
-	local mult = power or 1
-	local away = (root.Position - fromPosition) * Vector3.new(1, 0, 1)
-	away = away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)
-	local launchVelocity = (away * FLING_HORIZONTAL_SPEED + Vector3.new(0, FLING_UPWARD_SPEED, 0)) * mult
-
-	playSound("Fling", root.Position)
-
-	pcall(function()
-		if not root.Anchored then
-			hum:ChangeState(Enum.HumanoidStateType.Physics)
-			root.AssemblyLinearVelocity = launchVelocity
-			root.AssemblyAngularVelocity = FLING_SPIN * mult
-			root:ApplyImpulse(launchVelocity * root.AssemblyMass)
-			task.delay(1.5, function()
-				if hum.Parent and hum.Health > 0 then
-					hum:ChangeState(Enum.HumanoidStateType.GettingUp)
-				end
-			end)
-		end
-	end)
-end
-
--- Teleports to the target for a longer duration, applies physics fling, then returns
-local function strike(model, returnCFrame, power, lingerTime, returnDelay)
-	local char, _, root = body()
+-- Sticks to target.CFrame every Heartbeat, spins unanchored to physics-fling them, then returns cleanly
+local function strike(model, returnCFrame, power, lingerTime)
+	local char, hum, root = body()
 	local target = model and model:FindFirstChild("HumanoidRootPart")
-	if not char or not root or not target or isTeleporting then return end
+	if not char or not hum or not root or not target or not target.Parent or isTeleporting then return end
 
 	isTeleporting = true
 	returnCFrame = returnCFrame or safePositionCFrame or root.CFrame
-	local wasAnchored = root.Anchored
-	root.Anchored = true
 
-	local spot = target.CFrame
-	char:PivotTo(spot)
-	playSound("Teleport", root)
+	local prevAnchored = root.Anchored
+	root.Anchored = false -- MUST be unanchored so Roblox physics collisions can transfer velocity
 
-	task.wait(lingerTime or TELEPORT_LINGER_TIME)
-	if target.Parent then
-		flingTarget(model, spot.Position - spot.LookVector * 3, power)
+	-- Add a strong spin force on our own HumanoidRootPart (which we have network ownership of)
+	local spinForce = Instance.new("BodyAngularVelocity")
+	spinForce.Name = "KilldroidFlingSpin"
+	spinForce.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
+	spinForce.P = math.huge
+	spinForce.AngularVelocity = FLING_ANGULAR_SPEED * (power or 1)
+	spinForce.Parent = root
+
+	-- Prevent ragdoll on ourselves while spinning
+	local prevPlatformStand = hum.PlatformStand
+	hum.PlatformStand = true
+
+	-- Keep limbs colliding with the target so the spin transfers momentum
+	local prevCanCollide = {}
+	for _, part in char:GetDescendants() do
+		if part:IsA("BasePart") then
+			prevCanCollide[part] = part.CanCollide
+			part.CanCollide = true
+		end
 	end
 
-	task.wait(returnDelay or TELEPORT_RETURN_DELAY)
-	if char.Parent and player.Character == char then
+	playSound("Teleport", root)
+
+	local elapsed = 0
+	local duration = lingerTime or TELEPORT_LINGER_TIME
+	local initialTargetPos = target.Position
+	local flungSoundPlayed = false
+
+	-- Follow the target EVERY frame until the timer finishes or they get flung away
+	while elapsed < duration do
+		if not char.Parent or player.Character ~= char or not root.Parent then
+			break
+		end
+		if not target.Parent then
+			break
+		end
+
+		-- Stick directly to the target's live position + slight jitter to ensure hitbox overlap
+		local jitter = Vector3.new(
+			(math.random() - 0.5) * 1.2,
+			(math.random() - 0.5) * 0.6,
+			(math.random() - 0.5) * 1.2
+		)
+		root.CFrame = CFrame.new(target.Position + jitter)
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = FLING_ANGULAR_SPEED * (power or 1)
+
+		-- Stop early if the target is clearly launched
+		local targetSpeed = target.AssemblyLinearVelocity.Magnitude
+		local movedFar = (target.Position - initialTargetPos).Magnitude > 25
+		if elapsed > 0.12 and (targetSpeed >= TARGET_FLUNG_SPEED or movedFar) then
+			if not flungSoundPlayed then
+				flungSoundPlayed = true
+				playSound("Fling", target.Position)
+			end
+			break
+		end
+
+		local dt = RunService.Heartbeat:Wait()
+		elapsed += dt
+	end
+
+	-- Cleanup spin & collisions
+	spinForce:Destroy()
+	for part, canCollide in prevCanCollide do
+		if part.Parent then
+			part.CanCollide = canCollide
+		end
+	end
+	if hum.Parent then
+		hum.PlatformStand = prevPlatformStand
+	end
+
+	-- Snap back cleanly and kill all leftover velocity so we don't fling ourselves
+	if char.Parent and player.Character == char and root.Parent then
 		char:PivotTo(returnCFrame)
 		safePositionCFrame = returnCFrame
 		lastFlingRecover = os.clock()
-		playSound("Return", root)
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
-		root.Anchored = wasAnchored
+		root.Anchored = prevAnchored
+		playSound("Return", root)
+	elseif root and root.Parent then
+		root.Anchored = prevAnchored
 	end
+
 	isTeleporting = false
 end
 
@@ -332,7 +370,7 @@ local function fireRocket(origin, direction, ignore, returnCFrame, volley)
 		if #targets > 0 then
 			task.spawn(function()
 				for _, model in targets do
-					strike(model, returnCFrame, 1, TELEPORT_LINGER_TIME, TELEPORT_RETURN_DELAY)
+					strike(model, returnCFrame, 1, TELEPORT_LINGER_TIME)
 				end
 			end)
 		end
@@ -754,10 +792,10 @@ function abilities.Detonate()
 	local returnCFrame = safePositionCFrame or root.CFrame
 	for _, model in targets do
 		if not char.Parent or player.Character ~= char then break end
-		strike(model, returnCFrame, 1.6, TELEPORT_LINGER_TIME, TELEPORT_RETURN_DELAY)
+		strike(model, returnCFrame, 1.6, TELEPORT_LINGER_TIME)
 	end
 
-	if char.Parent and player.Character == char then
+	if char.Parent and player.Character == char and root.Parent then
 		char:PivotTo(returnCFrame)
 		safePositionCFrame = returnCFrame
 		lastFlingRecover = os.clock()
@@ -816,7 +854,6 @@ RunService.Heartbeat:Connect(function()
 			playSound("Return", root)
 		end
 	else
-		-- Record stable position while not being flung
 		local state = hum:GetState()
 		if state ~= Enum.HumanoidStateType.Physics and state ~= Enum.HumanoidStateType.FallingDown then
 			safePositionCFrame = root.CFrame
