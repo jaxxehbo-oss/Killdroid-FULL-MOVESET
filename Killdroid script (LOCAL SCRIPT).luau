@@ -39,14 +39,15 @@ local ROCKET_TEXTURE_ID = ""
 local ROCKET_SCALE = Vector3.new(0.2, 0.2, 0.2)
 local WELD_TEXTURE = ""
 
--- Teleport & physics-fling tuning
-local TELEPORT_LINGER_TIME = 0.85    -- total time you stick to & spin on the target
-local FLING_ANGULAR_SPEED = Vector3.new(99999, 99999, 99999) -- extreme spin to transfer physics momentum
-local TARGET_FLUNG_SPEED = 75        -- stop early if the target is already launched fast
+-- Walkfling & sticky teleport tuning
+local TELEPORT_LINGER_TIME = 0.90     -- total time sticking & walkflinging on the target
+local WALKFLING_SPEED = 6000          -- high linear velocity used to transfer fling momentum on contact
+local WALKFLING_SPIN = 5000           -- high angular velocity alongside linear walkfling
+local TARGET_FLUNG_SPEED = 70         -- stop early once target is visibly launched
 
--- Self-fling detection & snap-back tuning
-local FLING_DETECT_SPEED = 85
-local FLING_DETECT_SPIN = 25
+-- Self-fling detection & snap-back tuning (for external flings when NOT actively striking)
+local FLING_DETECT_SPEED = 95
+local FLING_DETECT_SPIN = 35
 local FLING_RECOVER_COOLDOWN = 0.35
 
 local FLIGHT_SPEED = 22
@@ -72,6 +73,17 @@ local cinemaGui, normalFov = nil, nil
 
 local safePositionCFrame = nil
 local lastFlingRecover = 0
+
+local WALKFLING_DIRS = {
+	Vector3.new(1, 0.4, 0),
+	Vector3.new(-1, 0.4, 0),
+	Vector3.new(0, 0.4, 1),
+	Vector3.new(0, 0.4, -1),
+	Vector3.new(0, 1, 0),
+	Vector3.new(0, -1, 0),
+	Vector3.new(1, -0.5, 1),
+	Vector3.new(-1, 0.8, -1),
+}
 
 local function isEnabled()
 	local attr = player:GetAttribute("Killdroid")
@@ -153,7 +165,7 @@ local function movementSounds(char)
 	end
 end
 
----------------- LOCAL VISUALS & STICKY PHYSICS-FLING TELEPORT
+---------------- LOCAL VISUALS & WALKFLING TELEPORT STRIKE
 local function warningSymbol(root, duration, size)
 	local char = root.Parent
 	local torso = char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")) or root
@@ -208,7 +220,7 @@ local function boom(position, radius)
 	end
 end
 
--- Sticks to target.CFrame every Heartbeat, spins unanchored to physics-fling them, then returns cleanly
+-- Teleports to target, cycles extreme walkfling velocities around them every Heartbeat, then snaps back
 local function strike(model, returnCFrame, power, lingerTime)
 	local char, hum, root = body()
 	local target = model and model:FindFirstChild("HumanoidRootPart")
@@ -217,22 +229,14 @@ local function strike(model, returnCFrame, power, lingerTime)
 	isTeleporting = true
 	returnCFrame = returnCFrame or safePositionCFrame or root.CFrame
 
+	local mult = power or 1
 	local prevAnchored = root.Anchored
-	root.Anchored = false -- MUST be unanchored so Roblox physics collisions can transfer velocity
+	root.Anchored = false
 
-	-- Add a strong spin force on our own HumanoidRootPart (which we have network ownership of)
-	local spinForce = Instance.new("BodyAngularVelocity")
-	spinForce.Name = "KilldroidFlingSpin"
-	spinForce.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
-	spinForce.P = math.huge
-	spinForce.AngularVelocity = FLING_ANGULAR_SPEED * (power or 1)
-	spinForce.Parent = root
-
-	-- Prevent ragdoll on ourselves while spinning
 	local prevPlatformStand = hum.PlatformStand
 	hum.PlatformStand = true
 
-	-- Keep limbs colliding with the target so the spin transfers momentum
+	-- Enable collisions on character parts so high-velocity walkfling transfers into target
 	local prevCanCollide = {}
 	for _, part in char:GetDescendants() do
 		if part:IsA("BasePart") then
@@ -244,33 +248,30 @@ local function strike(model, returnCFrame, power, lingerTime)
 	playSound("Teleport", root)
 
 	local elapsed = 0
+	local stepIndex = 0
 	local duration = lingerTime or TELEPORT_LINGER_TIME
 	local initialTargetPos = target.Position
 	local flungSoundPlayed = false
 
-	-- Follow the target EVERY frame until the timer finishes or they get flung away
 	while elapsed < duration do
-		if not char.Parent or player.Character ~= char or not root.Parent then
-			break
-		end
-		if not target.Parent then
+		if not char.Parent or player.Character ~= char or not root.Parent or not target.Parent then
 			break
 		end
 
-		-- Stick directly to the target's live position + slight jitter to ensure hitbox overlap
-		local jitter = Vector3.new(
-			(math.random() - 0.5) * 1.2,
-			(math.random() - 0.5) * 0.6,
-			(math.random() - 0.5) * 1.2
-		)
-		root.CFrame = CFrame.new(target.Position + jitter)
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = FLING_ANGULAR_SPEED * (power or 1)
+		stepIndex += 1
+		local rawDir = WALKFLING_DIRS[(stepIndex - 1) % #WALKFLING_DIRS + 1]
+		local dir = rawDir.Magnitude > 0 and rawDir.Unit or Vector3.new(0, 1, 0)
 
-		-- Stop early if the target is clearly launched
+		-- Position right on/around the target's live spot while applying extreme walkfling velocity
+		local microOffset = dir * 1.15
+		root.CFrame = CFrame.new(target.Position + microOffset) * CFrame.Angles(stepIndex * 1.3, stepIndex * 2.1, stepIndex * 0.7)
+		root.AssemblyLinearVelocity = dir * (WALKFLING_SPEED * mult)
+		root.AssemblyAngularVelocity = Vector3.new(WALKFLING_SPIN, WALKFLING_SPIN, WALKFLING_SPIN) * mult
+
+		-- Check if the target got flung away
 		local targetSpeed = target.AssemblyLinearVelocity.Magnitude
-		local movedFar = (target.Position - initialTargetPos).Magnitude > 25
-		if elapsed > 0.12 and (targetSpeed >= TARGET_FLUNG_SPEED or movedFar) then
+		local movedFar = (target.Position - initialTargetPos).Magnitude > 22
+		if elapsed > 0.08 and (targetSpeed >= TARGET_FLUNG_SPEED or movedFar) then
 			if not flungSoundPlayed then
 				flungSoundPlayed = true
 				playSound("Fling", target.Position)
@@ -282,8 +283,7 @@ local function strike(model, returnCFrame, power, lingerTime)
 		elapsed += dt
 	end
 
-	-- Cleanup spin & collisions
-	spinForce:Destroy()
+	-- Restore collisions and clear walkfling velocities immediately on return
 	for part, canCollide in prevCanCollide do
 		if part.Parent then
 			part.CanCollide = canCollide
@@ -293,16 +293,19 @@ local function strike(model, returnCFrame, power, lingerTime)
 		hum.PlatformStand = prevPlatformStand
 	end
 
-	-- Snap back cleanly and kill all leftover velocity so we don't fling ourselves
 	if char.Parent and player.Character == char and root.Parent then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
 		char:PivotTo(returnCFrame)
-		safePositionCFrame = returnCFrame
-		lastFlingRecover = os.clock()
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
 		root.Anchored = prevAnchored
+		safePositionCFrame = returnCFrame
+		lastFlingRecover = os.clock()
 		playSound("Return", root)
 	elseif root and root.Parent then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
 		root.Anchored = prevAnchored
 	end
 
@@ -796,13 +799,15 @@ function abilities.Detonate()
 	end
 
 	if char.Parent and player.Character == char and root.Parent then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
 		char:PivotTo(returnCFrame)
-		safePositionCFrame = returnCFrame
-		lastFlingRecover = os.clock()
-		playSound("Return", root)
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
 		root.Anchored = false
+		safePositionCFrame = returnCFrame
+		lastFlingRecover = os.clock()
+		playSound("Return", root)
 	end
 
 	isDetonating = false
@@ -845,6 +850,8 @@ RunService.Heartbeat:Connect(function()
 	if isPlayerBeingFlung(hum, root) then
 		if safePositionCFrame and (now - lastFlingRecover) >= FLING_RECOVER_COOLDOWN then
 			lastFlingRecover = now
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
 			char:PivotTo(safePositionCFrame)
 			root.AssemblyLinearVelocity = Vector3.zero
 			root.AssemblyAngularVelocity = Vector3.zero
