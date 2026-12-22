@@ -29,6 +29,8 @@ local SOUNDS = {
 	Detonate = "rbxassetid://101448668764783",
 	Warning = "rbxassetid://137323819380513",
 	Explosion = "",
+	PropelWindup = "rbxassetid://90924630271152",
+	PropelCrash = "rbxassetid://70477020286528",
 }
 
 ---------------- ANIMATIONS (replicates via Animator to other players)
@@ -41,8 +43,9 @@ local ANIMATIONS = {
 	FlightStart = "rbxassetid://114630408750358",
 }
 
-local COOLDOWN = { Eject = 2.5, Flight = 20, Deploy = 15, Detonate = 25 }
+local COOLDOWN = { Eject = 2.5, Flight = 20, Deploy = 15, Detonate = 25, Propel = 18 }
 local BLAST_RADIUS = 10
+local PROPEL_RADIUS = 10
 local ROCKET_SPEED = 135
 local ROCKET_ROTATION = CFrame.Angles(0, math.rad(90), 0)
 local ROCKET_MESH_ID = "124992055962418"
@@ -76,9 +79,11 @@ local botList = {}
 local botsMade = 0
 local isTeleporting = false
 local isDetonating = false
+local isPropelling = false
 local slowUntil = 0
 local sprinting = false
 local flight = nil
+local cancelFlightRagdoll = false
 local activeFlightSoundLoop = nil
 local cinemaGui, normalFov = nil, nil
 
@@ -175,7 +180,7 @@ local function stopTrack(track, fadeTime)
 end
 
 local function setLocomotion(desiredKey)
-	if not isEnabled() or flight ~= nil or isDetonating or isTeleporting then
+	if not isEnabled() or flight ~= nil or isDetonating or isTeleporting or isPropelling then
 		if currentLocomotionTrack and currentLocomotionTrack.IsPlaying then
 			currentLocomotionTrack:Stop(0.1)
 		end
@@ -276,7 +281,7 @@ local function movementSounds(char)
 	local walk, rising = nil, false
 	while char.Parent and player.Character == char do
 		local v = root.AssemblyLinearVelocity
-		local free = not root.Anchored and flight == nil and not isTeleporting
+		local free = not root.Anchored and flight == nil and not isTeleporting and not isPropelling
 		local walking = free and Vector3.new(v.X, 0, v.Z).Magnitude > 2 and math.abs(v.Y) < 3
 		if walking and not walk then
 			walk = playSound("Walk", root, true)
@@ -347,6 +352,62 @@ local function boom(position, radius)
 		playSound("Explosion", position)
 	else
 		playSound("RocketExplode", position)
+	end
+end
+
+local function sampleGroundAt(originPos, ignoreInstances)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = ignoreInstances
+	params.RespectCanCollide = false
+
+	local hit = workspace:Raycast(originPos + Vector3.new(0, 2, 0), Vector3.new(0, -20, 0), params)
+	if hit then
+		local mat = hit.Material
+		local color = hit.Instance and hit.Instance:IsA("BasePart") and hit.Instance.Color or Color3.fromRGB(125, 120, 110)
+		if mat == Enum.Material.Grass or mat == Enum.Material.LeafyGrass then
+			color = hit.Instance and hit.Instance:IsA("BasePart") and hit.Instance.Color or Color3.fromRGB(75, 135, 65)
+		elseif mat == Enum.Material.Sand or mat == Enum.Material.Sandstone then
+			color = hit.Instance and hit.Instance:IsA("BasePart") and hit.Instance.Color or Color3.fromRGB(210, 190, 130)
+		elseif mat == Enum.Material.Snow or mat == Enum.Material.Glacier or mat == Enum.Material.Ice then
+			color = Color3.fromRGB(230, 240, 250)
+		elseif mat == Enum.Material.Rock or mat == Enum.Material.Slate or mat == Enum.Material.Basalt then
+			color = Color3.fromRGB(110, 108, 105)
+		end
+		return hit.Position, mat, color
+	end
+	return originPos, Enum.Material.Rock, Color3.fromRGB(120, 115, 110)
+end
+
+local function eruptGround(groundPos, mat, color, radius)
+	for i = 1, 14 do
+		local angle = (i / 14) * math.pi * 2 + math.random(-15, 15) * 0.01
+		local dist = math.random(2, math.max(3, math.floor(radius * 0.9)))
+		local outDir = Vector3.new(math.cos(angle), 0, math.sin(angle))
+
+		local chunk = Instance.new("Part")
+		chunk.Material = mat
+		chunk.Color = color
+		chunk.Size = Vector3.new(
+			math.random(12, 26) * 0.1,
+			math.random(14, 28) * 0.1,
+			math.random(12, 26) * 0.1
+		)
+		chunk.CFrame = CFrame.new(groundPos + outDir * 1.4) * CFrame.Angles(math.random(), math.random(), math.random())
+		chunk.Anchored = false
+		chunk.CanCollide = true
+		chunk.CanQuery = false
+		chunk.CanTouch = false
+		chunk.AssemblyLinearVelocity = outDir * (dist * 5) + Vector3.new(0, math.random(28, 45), 0)
+		chunk.AssemblyAngularVelocity = Vector3.new(math.random(-12, 12), math.random(-12, 12), math.random(-12, 12))
+		chunk.Parent = workspace
+
+		Debris:AddItem(chunk, 1.4)
+		task.delay(0.8, function()
+			if chunk.Parent then
+				TweenService:Create(chunk, TweenInfo.new(0.55, Enum.EasingStyle.Quad), { Transparency = 1 }):Play()
+			end
+		end)
 	end
 end
 
@@ -668,6 +729,8 @@ local function startFlight()
 	local char, hum, root = body()
 	if not char or flight then return end
 
+	cancelFlightRagdoll = false
+
 	local attachment = Instance.new("Attachment")
 	attachment.Parent = root
 
@@ -701,26 +764,37 @@ local function startFlight()
 
 	local t, connection = 0, nil
 	local marker, spinner = makeCrosshair()
-	local function stop()
+	local function stop(skipRagdoll)
 		if connection then
 			connection:Disconnect()
 			connection = nil
 		end
 		stopTrack(startTrack, 0.1)
 		stopTrack(midTrack, 0.12)
-		if align.Parent then align:Destroy() end
-		if marker.Parent then marker:Destroy() end
-		if lift.Parent then lift:Destroy() end
-		if attachment.Parent then attachment:Destroy() end
-		hum.PlatformStand = false
+		if align and align.Parent then align:Destroy() end
+		if marker and marker.Parent then marker:Destroy() end
+		if lift and lift.Parent then lift:Destroy() end
+		if attachment and attachment.Parent then attachment:Destroy() end
+		if hum and hum.Parent then
+			hum.PlatformStand = false
+		end
 		flight = nil
 		stopFlightSound()
+		if not skipRagdoll and hum and hum.Health > 0 then
+			ragdoll(hum, 1)
+		end
+		cancelFlightRagdoll = false
 	end
-	flight = stop
+	flight = function()
+		stop(cancelFlightRagdoll)
+	end
 
 	connection = RunService.Heartbeat:Connect(function(dt)
 		if hum.Health <= 0 or not root.Parent then
-			return stop()
+			return stop(true)
+		end
+		if isPropelling then
+			return stop(true)
 		end
 		if root.Anchored or isTeleporting then
 			return
@@ -760,8 +834,7 @@ local function startFlight()
 				local legs = hum.RigType == Enum.HumanoidRigType.R6 and 3 or hum.HipHeight + root.Size.Y / 2
 				local drop = legs + 1
 				if workspace:Raycast(root.Position, Vector3.new(0, -drop, 0), params) then
-					stop()
-					ragdoll(hum, 1)
+					stop(false)
 					return
 				end
 			end
@@ -1011,12 +1084,143 @@ function abilities.Detonate()
 	isDetonating = false
 end
 
+function abilities.Propel()
+	local char, hum, root = body()
+	if not char or isPropelling or isTeleporting or isDetonating then return end
+	isPropelling = true
+
+	local wasInFlight = flight ~= nil
+	if wasInFlight and flight then
+		cancelFlightRagdoll = true
+		flight()
+		task.wait()
+	end
+
+	-- 0.3 second windup with windup sound
+	root.Anchored = true
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	playSound("PropelWindup", root)
+
+	task.wait(0.3)
+	if player.Character ~= char or hum.Health <= 0 or not root.Parent then
+		if root and root.Parent then root.Anchored = false end
+		isPropelling = false
+		return
+	end
+
+	root.Anchored = false
+	hum.PlatformStand = false
+
+	local look = workspace.CurrentCamera.CFrame
+	local flatLook = Vector3.new(look.LookVector.X, 0, look.LookVector.Z)
+	if flatLook.Magnitude < 0.01 then
+		flatLook = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+	end
+	local moveDir = flatLook.Magnitude > 0.01 and flatLook.Unit or Vector3.zero
+
+	-- Quick jump into air, or force straight down fast if launched mid-flight
+	local launchedUp = not wasInFlight
+	if launchedUp then
+		root.AssemblyLinearVelocity = moveDir * 72 + Vector3.new(0, 88, 0)
+	else
+		root.AssemblyLinearVelocity = moveDir * 55 + Vector3.new(0, -145, 0)
+	end
+	root.AssemblyAngularVelocity = Vector3.zero
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { char, killbotFolder }
+	rayParams.RespectCanCollide = true
+
+	local legs = hum.RigType == Enum.HumanoidRigType.R6 and 3 or hum.HipHeight + root.Size.Y / 2
+	local groundDist = legs + 1.5
+	local elapsed = 0
+	local peakReached = not launchedUp
+	local landed = false
+
+	while elapsed < 4 do
+		if not char.Parent or player.Character ~= char or hum.Health <= 0 or not root.Parent then
+			break
+		end
+		if isTeleporting then
+			break
+		end
+
+		local dt = RunService.Heartbeat:Wait()
+		elapsed += dt
+
+		if not peakReached and root.AssemblyLinearVelocity.Y <= 2 and elapsed > 0.12 then
+			peakReached = true
+		end
+
+		if peakReached then
+			local curVel = root.AssemblyLinearVelocity
+			local fastDown = math.max(curVel.Y - 260 * dt, -190)
+			local fastHoriz = moveDir * 78
+			root.AssemblyLinearVelocity = Vector3.new(fastHoriz.X, fastDown, fastHoriz.Z)
+		end
+
+		local minAir = launchedUp and 0.22 or 0.03
+		if peakReached and elapsed >= minAir then
+			local hit = workspace:Raycast(root.Position, Vector3.new(0, -groundDist, 0), rayParams)
+			if hit then
+				landed = true
+				break
+			end
+		end
+	end
+
+	if not char.Parent or player.Character ~= char or hum.Health <= 0 or not root.Parent then
+		isPropelling = false
+		return
+	end
+
+	local impactPos = root.Position
+	local groundPos, mat, color = sampleGroundAt(impactPos, { char, killbotFolder })
+	local landingSpot = CFrame.new(groundPos + Vector3.new(0, legs + 0.15, 0)) * root.CFrame.Rotation
+	if landed then
+		char:PivotTo(landingSpot)
+	end
+
+	playSound("PropelCrash", root)
+	shake(0.6, 1.1)
+	eruptGround(groundPos, mat, color, PROPEL_RADIUS)
+
+	local targets = {}
+	for _, item in workspace:GetDescendants() do
+		local model = item:IsA("Humanoid") and item.Parent
+		local otherRoot = model and model:FindFirstChild("HumanoidRootPart")
+		if otherRoot and model ~= char and item.Health > 0 and (otherRoot.Position - groundPos).Magnitude <= PROPEL_RADIUS then
+			table.insert(targets, model)
+		end
+	end
+
+	local finalSpot = root.CFrame
+	isPropelling = false
+
+	for _, model in targets do
+		if not char.Parent or player.Character ~= char then break end
+		strike(model, finalSpot, 1, TELEPORT_LINGER_TIME)
+		finalSpot = root.CFrame
+	end
+
+	if char.Parent and player.Character == char and root.Parent then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		char:PivotTo(finalSpot)
+		safePositionCFrame = finalSpot
+		lastFlingRecover = os.clock()
+	end
+end
+
 local function triggerAbility(name)
 	if not isEnabled() then return end
 	local ability = abilities[name]
 	local _, _, root = body()
 	if not ability or not root or root.Anchored then return end
-	if name == "Detonate" and (isDetonating or isTeleporting) then return end
+	if name == "Detonate" and (isDetonating or isTeleporting or isPropelling) then return end
+	if name == "Propel" and (isPropelling or isTeleporting or isDetonating) then return end
 
 	local now = os.clock()
 	if now < (cooldowns[name] or 0) then return end
@@ -1040,7 +1244,7 @@ RunService.Heartbeat:Connect(function()
 	local char, hum, root = body()
 	if not char or not hum or not root then return end
 
-	if isTeleporting or root.Anchored or flight ~= nil then
+	if isTeleporting or isPropelling or root.Anchored or flight ~= nil then
 		return
 	end
 
@@ -1072,6 +1276,7 @@ local keys = {
 	Flight = Enum.KeyCode.Q,
 	Deploy = Enum.KeyCode.E,
 	Detonate = Enum.KeyCode.R,
+	Propel = Enum.KeyCode.F,
 }
 
 for name, key in keys do
@@ -1111,6 +1316,8 @@ player.CharacterAdded:Connect(function(char)
 	sprinting = false
 	isDetonating = false
 	isTeleporting = false
+	isPropelling = false
+	cancelFlightRagdoll = false
 	safePositionCFrame = nil
 	if flight then
 		flight()
@@ -1131,8 +1338,15 @@ local ICONS = {
 	Flight = "100855800683487",
 	Deploy = "127291913823933",
 	Detonate = "98349730575116",
+	Propel = "79164681608145",
 }
-local MOVES = { { "Eject", "" }, { "Flight", "" }, { "Deploy", "" }, { "Detonate", "" } }
+local MOVES = {
+	{ "Eject", "" },
+	{ "Flight", "" },
+	{ "Deploy", "" },
+	{ "Detonate", "" },
+	{ "Propel", "F" },
+}
 
 local bar = Instance.new("ScreenGui")
 bar.Name = "KilldroidMoves"
@@ -1142,7 +1356,7 @@ bar.Parent = player:WaitForChild("PlayerGui")
 local holder = Instance.new("Frame")
 holder.AnchorPoint = Vector2.new(0.5, 1)
 holder.Position = UDim2.new(0.5, 0, 1, -90)
-holder.Size = UDim2.fromOffset(344, 80)
+holder.Size = UDim2.fromOffset(#MOVES * 88 - 8, 80)
 holder.BackgroundTransparency = 1
 holder.Parent = bar
 
@@ -1184,7 +1398,10 @@ for index, move in MOVES do
 	shade.Visible = false
 	shade.Parent = box
 
-	makeLabel(box, key, UDim2.fromOffset(30, 18), UDim2.fromOffset(2, 2), 14)
+	if key ~= "" then
+		local keyLabel = makeLabel(box, key, UDim2.fromOffset(22, 18), UDim2.fromOffset(4, 2), 14)
+		keyLabel.TextXAlignment = Enum.TextXAlignment.Left
+	end
 	makeLabel(box, name, UDim2.new(1, 0, 0, 18), UDim2.new(0, 0, 1, -19), 13)
 	local timer = makeLabel(box, "", UDim2.fromScale(1, 1), UDim2.new(), 26)
 	if name == "Deploy" then
