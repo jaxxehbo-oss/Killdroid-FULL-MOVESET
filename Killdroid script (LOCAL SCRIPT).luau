@@ -54,9 +54,12 @@ local ROCKET_MESH_ID = "124992055962418"
 local ROCKET_TEXTURE_ID = ""
 local ROCKET_SCALE = Vector3.new(0.2, 0.2, 0.2)
 local WELD_TEXTURE = ""
+local KILLBOT_FACE_DECAL = "rbxassetid://7156832143"
 
-local KILLBOT_LIFESPAN = 90 -- 1 minute 30 seconds
+local KILLBOT_LIFESPAN = 110 -- 110 seconds
 local KILLBOT_HEALTHBAR_MAX_DISTANCE = 15
+local KILLBOT_STEP_INTERVAL = 0.22 -- chunky step interval (not smooth)
+local KILLBOT_SELFDESTRUCT_RANGE = 10
 
 -- Walkfling & sticky teleport tuning
 local TELEPORT_LINGER_TIME = 0.38
@@ -77,7 +80,7 @@ local FALL_SPEED = 11
 
 local WALK_SPEED, SPRINT_SPEED = 11, 26
 local MAX_KILLBOTS = 4
-local KILLBOT_COLORS = { Color3.fromRGB(55, 140, 87), Color3.fromRGB(140, 61, 55) }
+local KILLBOT_COLORS = { Color3.fromRGB(106, 152, 114), Color3.fromRGB(140, 61, 55) }
 
 local cooldowns: { [string]: number } = {}
 local killbotFolder = nil
@@ -97,6 +100,7 @@ local flight = nil
 local cancelFlightRagdoll = false
 local activeFlightSoundLoop = nil
 local cinemaGui, normalFov = nil, nil
+local lastMoveDustAt = 0
 
 local safePositionCFrame = nil
 local lastFlingRecover = 0
@@ -482,6 +486,260 @@ local function eruptGround(groundPos, mat, color, radius)
 	end
 end
 
+local function spawnMovementDust(char, hum, root, isSprint)
+	local groundPos, _, groundColor = sampleGroundAt(root.Position, { char, killbotFolder, propelIndicatorPart })
+	local puffCount = isSprint and 3 or 2
+	for i = 1, puffCount do
+		local angle = math.random() * math.pi * 2
+		local radial = math.random(4, 15) * 0.1
+		local offset = Vector3.new(math.cos(angle) * radial, math.random(2, 8) * 0.1, math.sin(angle) * radial)
+		local puff = Instance.new("Part")
+		puff.Name = "KilldroidMoveDust"
+		puff.Shape = Enum.PartType.Ball
+		puff.Material = Enum.Material.SmoothPlastic
+		puff.Color = groundColor:Lerp(Color3.fromRGB(235, 232, 225), 0.55)
+		puff.Transparency = isSprint and 0.35 or 0.48
+		puff.Size = Vector3.one * (isSprint and math.random(9, 15) * 0.1 or math.random(6, 11) * 0.1)
+		puff.Position = groundPos + offset
+		puff.Anchored = true
+		puff.CanCollide = false
+		puff.CanQuery = false
+		puff.CanTouch = false
+		puff.Parent = workspace
+
+		local drift = -hum.MoveDirection * (isSprint and 3.5 or 1.6) + Vector3.new(
+			math.random(-15, 15) * 0.1,
+			math.random(8, 18) * 0.1,
+			math.random(-15, 15) * 0.1
+		)
+		local life = isSprint and 0.42 or 0.34
+		TweenService:Create(puff, TweenInfo.new(life, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Position = puff.Position + drift,
+			Size = puff.Size * (isSprint and 2.1 or 1.75),
+			Transparency = 1,
+		}):Play()
+		Debris:AddItem(puff, life + 0.05)
+	end
+end
+
+local function spawnPropelLandingEffects(groundPos, mat, color)
+	eruptGround(groundPos, mat, color, PROPEL_RADIUS + 2)
+
+	for i = 1, 10 do
+		local ang = (i / 10) * math.pi * 2 + math.random(-20, 20) * 0.01
+		local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+		local slab = Instance.new("Part")
+		slab.Name = "KilldroidPropelDebris"
+		slab.Material = mat
+		slab.Color = color:Lerp(Color3.fromRGB(60, 58, 55), 0.25)
+		slab.Size = Vector3.new(math.random(14, 28) * 0.1, math.random(6, 14) * 0.1, math.random(14, 28) * 0.1)
+		slab.CFrame = CFrame.new(groundPos + dir * math.random(10, 45) * 0.1 + Vector3.new(0, 0.3, 0))
+			* CFrame.Angles(math.random(-1, 1), math.random(-3, 3), math.random(-1, 1))
+		slab.Anchored = false
+		slab.CanCollide = true
+		slab.CanQuery = false
+		slab.CanTouch = false
+		slab.AssemblyLinearVelocity = dir * math.random(14, 28) + Vector3.new(0, math.random(22, 38), 0)
+		slab.AssemblyAngularVelocity = Vector3.new(math.random(-14, 14), math.random(-14, 14), math.random(-14, 14))
+		slab.Parent = workspace
+		Debris:AddItem(slab, 1.5)
+	end
+
+	local ring = Instance.new("Part")
+	ring.Name = "KilldroidPropelShockwave"
+	ring.Shape = Enum.PartType.Cylinder
+	ring.Material = Enum.Material.Neon
+	ring.Color = Color3.fromRGB(255, 115, 30)
+	ring.Transparency = 0.2
+	ring.Size = Vector3.new(0.45, 2, 2)
+	ring.CFrame = CFrame.new(groundPos + Vector3.new(0, 0.25, 0)) * CFrame.Angles(0, 0, math.rad(90))
+	ring.Anchored = true
+	ring.CanCollide = false
+	ring.CanQuery = false
+	ring.CanTouch = false
+	ring.Parent = workspace
+
+	TweenService:Create(ring, TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = Vector3.new(0.15, PROPEL_RADIUS * 2.8, PROPEL_RADIUS * 2.8),
+		Transparency = 1,
+	}):Play()
+	Debris:AddItem(ring, 0.5)
+
+	local core = Instance.new("Part")
+	core.Name = "KilldroidPropelBlastCore"
+	core.Shape = Enum.PartType.Ball
+	core.Material = Enum.Material.Neon
+	core.Color = Color3.fromRGB(255, 195, 70)
+	core.Transparency = 0.15
+	core.Size = Vector3.one * 1.5
+	core.Position = groundPos + Vector3.new(0, 0.8, 0)
+	core.Anchored = true
+	core.CanCollide = false
+	core.CanQuery = false
+	core.CanTouch = false
+	core.Parent = workspace
+
+	TweenService:Create(core, TweenInfo.new(0.32, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+		Size = Vector3.one * (PROPEL_RADIUS * 1.6),
+		Transparency = 1,
+	}):Play()
+	Debris:AddItem(core, 0.36)
+
+	for i = 1, 10 do
+		local ang = (i / 10) * math.pi * 2
+		local outDir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+		local smoke = Instance.new("Part")
+		smoke.Name = "KilldroidPropelSmoke"
+		smoke.Shape = Enum.PartType.Ball
+		smoke.Material = Enum.Material.SmoothPlastic
+		smoke.Color = i % 2 == 0 and Color3.fromRGB(70, 68, 66) or Color3.fromRGB(145, 140, 135)
+		smoke.Transparency = 0.3
+		smoke.Size = Vector3.one * math.random(18, 30) * 0.1
+		smoke.Position = groundPos + outDir * math.random(8, 28) * 0.1 + Vector3.new(0, 0.8, 0)
+		smoke.Anchored = true
+		smoke.CanCollide = false
+		smoke.CanQuery = false
+		smoke.CanTouch = false
+		smoke.Parent = workspace
+
+		TweenService:Create(smoke, TweenInfo.new(0.95, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Position = smoke.Position + outDir * 6 + Vector3.new(0, math.random(5, 11), 0),
+			Size = smoke.Size * 2.4,
+			Transparency = 1,
+		}):Play()
+		Debris:AddItem(smoke, 1.0)
+	end
+
+	for i = 1, 12 do
+		local ang = math.random() * math.pi * 2
+		local spark = Instance.new("Part")
+		spark.Name = "KilldroidPropelSpark"
+		spark.Material = Enum.Material.Neon
+		spark.Color = i % 2 == 0 and Color3.fromRGB(255, 220, 90) or Color3.fromRGB(255, 85, 25)
+		spark.Size = Vector3.new(0.22, 0.22, 0.85)
+		local targetPos = groundPos + Vector3.new(math.cos(ang) * math.random(4, 12), math.random(4, 13), math.sin(ang) * math.random(4, 12))
+		spark.CFrame = CFrame.lookAt(groundPos + Vector3.new(0, 0.5, 0), targetPos)
+		spark.Anchored = true
+		spark.CanCollide = false
+		spark.CanQuery = false
+		spark.CanTouch = false
+		spark.Parent = workspace
+
+		TweenService:Create(spark, TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Position = targetPos,
+			Transparency = 1,
+		}):Play()
+		Debris:AddItem(spark, 0.5)
+	end
+end
+
+local function spawnMuzzleSparks(originPos, direction, color)
+	local col = color or Color3.fromRGB(255, 110, 35)
+	for _ = 1, 6 do
+		local spread = Vector3.new(math.random(-4, 4) * 0.1, math.random(-4, 4) * 0.1, math.random(-4, 4) * 0.1)
+		local dir = (direction + spread).Unit
+		local spark = Instance.new("Part")
+		spark.Name = "KilldroidMuzzleSpark"
+		spark.Material = Enum.Material.Neon
+		spark.Color = col
+		spark.Size = Vector3.new(0.18, 0.18, 0.7)
+		local endPos = originPos + dir * math.random(3, 7)
+		spark.CFrame = CFrame.lookAt(originPos, endPos)
+		spark.Anchored = true
+		spark.CanCollide = false
+		spark.CanQuery = false
+		spark.CanTouch = false
+		spark.Parent = workspace
+
+		TweenService:Create(spark, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Position = endPos,
+			Transparency = 1,
+		}):Play()
+		Debris:AddItem(spark, 0.25)
+	end
+end
+
+local function createDetonateEffects(root, legOffset)
+	local core = Instance.new("Part")
+	core.Name = "KilldroidDetonateCore"
+	core.Shape = Enum.PartType.Ball
+	core.Material = Enum.Material.Neon
+	core.Color = Color3.fromRGB(255, 110, 25)
+	core.Transparency = 0.55
+	core.Size = Vector3.one * 2.2
+	core.Anchored = true
+	core.CanCollide = false
+	core.CanQuery = false
+	core.CanTouch = false
+	core.CFrame = root.CFrame
+	core.Parent = workspace
+
+	local ring = Instance.new("Part")
+	ring.Name = "KilldroidDetonateRing"
+	ring.Shape = Enum.PartType.Cylinder
+	ring.Material = Enum.Material.Neon
+	ring.Color = Color3.fromRGB(255, 70, 20)
+	ring.Transparency = 0.45
+	ring.Size = Vector3.new(0.2, 10, 10)
+	ring.Anchored = true
+	ring.CanCollide = false
+	ring.CanQuery = false
+	ring.CanTouch = false
+	ring.CFrame = CFrame.new(root.Position.X, root.Position.Y - legOffset + 0.15, root.Position.Z) * CFrame.Angles(0, 0, math.rad(90))
+	ring.Parent = workspace
+
+	local lastSparkAt = 0
+
+	local function update(progress, elapsedClock)
+		if not core.Parent or not ring.Parent then return end
+		local pulse = 0.8 + 0.35 * math.sin(elapsedClock * (10 + progress * 26))
+		local coreScale = (2.2 + progress * 7.5) * pulse
+		core.Size = Vector3.one * coreScale
+		core.Color = Color3.fromRGB(255, 115, 25):Lerp(Color3.fromRGB(255, 240, 150), progress ^ 1.5)
+		core.Transparency = math.clamp(0.55 - progress * 0.32, 0.18, 0.65)
+		core.CFrame = root.CFrame
+
+		local ringDiameter = 12 + progress * 24
+		ring.Size = Vector3.new(0.22, ringDiameter, ringDiameter)
+		ring.Color = Color3.fromRGB(255, 75, 20):Lerp(Color3.fromRGB(255, 200, 60), progress)
+		ring.Transparency = math.clamp(0.5 - progress * 0.25, 0.2, 0.65)
+		ring.CFrame = CFrame.new(root.Position.X, root.Position.Y - legOffset + 0.15, root.Position.Z) * CFrame.Angles(0, 0, math.rad(90))
+
+		local sparkInterval = math.max(0.04, 0.18 - progress * 0.13)
+		if (elapsedClock - lastSparkAt) >= sparkInterval then
+			lastSparkAt = elapsedClock
+			local ang = math.random() * math.pi * 2
+			local rad = math.random(25, 75) * 0.1
+			local basePos = root.Position + Vector3.new(math.cos(ang) * rad, -legOffset + 0.3, math.sin(ang) * rad)
+			local topPos = basePos + Vector3.new(math.cos(ang) * 1.4, math.random(4, 9), math.sin(ang) * 1.4)
+			local streak = Instance.new("Part")
+			streak.Name = "KilldroidDetonateStreak"
+			streak.Material = Enum.Material.Neon
+			streak.Color = progress > 0.7 and Color3.fromRGB(255, 235, 130) or Color3.fromRGB(255, 105, 25)
+			streak.Size = Vector3.new(0.18, 0.18, 1.3)
+			streak.CFrame = CFrame.lookAt(basePos, topPos)
+			streak.Anchored = true
+			streak.CanCollide = false
+			streak.CanQuery = false
+			streak.CanTouch = false
+			streak.Parent = workspace
+
+			TweenService:Create(streak, TweenInfo.new(0.32, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Position = topPos,
+				Transparency = 1,
+			}):Play()
+			Debris:AddItem(streak, 0.36)
+		end
+	end
+
+	local function destroy()
+		if core.Parent then core:Destroy() end
+		if ring.Parent then ring:Destroy() end
+	end
+
+	return update, destroy
+end
+
 -- Teleports onto target with velocity lead and applies walkfling momentum on contact while keeping camera still.
 local function strike(model, returnCFrame, power, lingerTime)
 	local char, hum, root = body()
@@ -619,19 +877,23 @@ local function attachRocketTrail(rocket, color)
 	trail.Parent = rocket
 end
 
-local function createJetpackThrustBeams(root, color, thrustSpeed)
+local function createJetpackThrustBeams(root, color, thrustSpeed, customOffsets)
 	local speed = thrustSpeed or 52
 	local colorVal = color or Color3.fromRGB(255, 70, 30)
 	local downDir = Vector3.new(0, -1, 0)
+	local offsets = customOffsets or {
+		Vector3.new(-0.95, -1.5, 0.45),
+		Vector3.new(0.95, -1.5, 0.45),
+	}
+	local isMini = customOffsets ~= nil
 	local beams = {}
 
-	for _, sideSign in { -1, 1 } do
-		local localOffset = Vector3.new(sideSign * 0.95, -1.5, 0.45)
+	for _, localOffset in offsets do
 		local startPos = root and root.CFrame:PointToWorldSpace(localOffset) or Vector3.zero
 
 		local tip = Instance.new("Part")
 		tip.Name = "KilldroidJetpackBeamTip"
-		tip.Size = Vector3.new(0.3, 0.3, 0.3)
+		tip.Size = Vector3.new(0.25, 0.25, 0.25)
 		tip.Transparency = 1
 		tip.Anchored = true
 		tip.CanCollide = false
@@ -641,22 +903,22 @@ local function createJetpackThrustBeams(root, color, thrustSpeed)
 		tip.Parent = workspace
 
 		local att0 = Instance.new("Attachment")
-		att0.Position = Vector3.new(0, 0, 0.65)
+		att0.Position = Vector3.new(0, 0, isMini and 0.35 or 0.65)
 		att0.Parent = tip
 
 		local att1 = Instance.new("Attachment")
-		att1.Position = Vector3.new(0, 0, -0.65)
+		att1.Position = Vector3.new(0, 0, isMini and -0.35 or -0.65)
 		att1.Parent = tip
 
 		local trail = Instance.new("Trail")
 		trail.Attachment0 = att0
 		trail.Attachment1 = att1
-		trail.Lifetime = 0.34
+		trail.Lifetime = isMini and 0.24 or 0.34
 		trail.MinLength = 0.05
 		trail.LightEmission = 0.9
 		trail.FaceCamera = true
 		trail.WidthScale = NumberSequence.new({
-			NumberSequenceKeypoint.new(0, 1.45),
+			NumberSequenceKeypoint.new(0, isMini and 0.82 or 1.45),
 			NumberSequenceKeypoint.new(1, 0),
 		})
 		trail.Transparency = NumberSequence.new({
@@ -672,17 +934,17 @@ local function createJetpackThrustBeams(root, color, thrustSpeed)
 		local smoke = Instance.new("ParticleEmitter")
 		smoke.Color = ColorSequence.new(Color3.fromRGB(210, 210, 215))
 		smoke.Size = NumberSequence.new({
-			NumberSequenceKeypoint.new(0, 0.75),
-			NumberSequenceKeypoint.new(1, 2.2),
+			NumberSequenceKeypoint.new(0, isMini and 0.4 or 0.75),
+			NumberSequenceKeypoint.new(1, isMini and 1.05 or 2.2),
 		})
 		smoke.Transparency = NumberSequence.new({
 			NumberSequenceKeypoint.new(0, 0.55),
 			NumberSequenceKeypoint.new(1, 1),
 		})
-		smoke.Lifetime = NumberRange.new(0.28, 0.48)
-		smoke.Rate = 14
-		smoke.Speed = NumberRange.new(2, 5)
-		smoke.SpreadAngle = Vector2.new(22, 22)
+		smoke.Lifetime = NumberRange.new(0.22, 0.42)
+		smoke.Rate = isMini and 12 or 14
+		smoke.Speed = NumberRange.new(1.5, 4)
+		smoke.SpreadAngle = Vector2.new(20, 20)
 		smoke.Parent = tip
 
 		table.insert(beams, {
@@ -695,13 +957,15 @@ local function createJetpackThrustBeams(root, color, thrustSpeed)
 		})
 	end
 
+	local cycleDist = isMini and 2.0 or 3.8
+
 	local function update(dt)
 		for _, b in beams do
 			if not root or not root.Parent then
 				b.tip.CFrame = CFrame.lookAt(b.origin, b.origin + downDir)
 			else
 				b.dist += speed * dt
-				if b.dist >= 3.8 then
+				if b.dist >= cycleDist then
 					b.origin = root.CFrame:PointToWorldSpace(b.localOffset)
 					b.dist = 0
 				end
@@ -723,6 +987,8 @@ local function createJetpackThrustBeams(root, color, thrustSpeed)
 end
 
 local function fireRocket(origin, direction, ignore, returnCFrame, volley, trailColor)
+	spawnMuzzleSparks(origin, direction, trailColor)
+
 	local rocket = Instance.new("Part")
 	rocket.Size = Vector3.new(0.6, 0.6, 2)
 	rocket.Color = trailColor or Color3.fromRGB(255, 80, 40)
@@ -1034,6 +1300,25 @@ local function startFlight()
 	hum.PlatformStand = true
 	hum:ChangeState(Enum.HumanoidStateType.Physics)
 
+	local windupRing = Instance.new("Part")
+	windupRing.Name = "KilldroidFlightWindupRing"
+	windupRing.Shape = Enum.PartType.Cylinder
+	windupRing.Material = Enum.Material.Neon
+	windupRing.Color = Color3.fromRGB(255, 120, 35)
+	windupRing.Transparency = 0.25
+	windupRing.Size = Vector3.new(0.2, 8, 8)
+	windupRing.CFrame = CFrame.new(root.Position - Vector3.new(0, getLegHeight(hum, root) - 0.1, 0)) * CFrame.Angles(0, 0, math.rad(90))
+	windupRing.Anchored = true
+	windupRing.CanCollide = false
+	windupRing.CanQuery = false
+	windupRing.CanTouch = false
+	windupRing.Parent = workspace
+	TweenService:Create(windupRing, TweenInfo.new(0.95, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = Vector3.new(0.1, 1.5, 1.5),
+		Transparency = 1,
+	}):Play()
+	Debris:AddItem(windupRing, 1.0)
+
 	local bodyVel = Instance.new("BodyVelocity")
 	bodyVel.MaxForce = Vector3.new(1e7, 1e7, 1e7)
 	bodyVel.Velocity = Vector3.zero
@@ -1166,15 +1451,44 @@ local function startFlight()
 	end)
 end
 
----------------- CLASSIC ROBLOX KILLBOT HEALTHBAR
-local function attachKillbotHealthBar(bot, lifespan)
+---------------- KILLBOT ASSEMBLY, ANTENNA, JETPACK & CLICK SELF-DESTRUCT
+local function selfDestructKillbot(botEntry)
+	if not botEntry or botEntry.destroying then return end
+	botEntry.destroying = true
+
+	if botEntry.thrustConn then
+		botEntry.thrustConn:Disconnect()
+		botEntry.thrustConn = nil
+	end
+	if botEntry.destroyThrust then
+		botEntry.destroyThrust()
+		botEntry.destroyThrust = nil
+	end
+
+	local idx = table.find(botList, botEntry)
+	if idx then
+		table.remove(botList, idx)
+		player:SetAttribute("Killbots", #botList)
+	end
+
+	local pos = botEntry.ball.Parent and botEntry.ball.Position or botEntry.model:GetPivot().Position
+	boom(pos, 8)
+	spawnMuzzleSparks(pos, Vector3.new(0, 1, 0), botEntry.accentColor)
+	playSound("KillbotExpire", pos)
+
+	if botEntry.model and botEntry.model.Parent then
+		botEntry.model:Destroy()
+	end
+end
+
+local function attachKillbotHealthBar(botEntry, lifespan)
 	local gui = Instance.new("BillboardGui")
 	gui.Name = "ClassicKillbotHealth"
 	gui.Size = UDim2.fromOffset(88, 12)
-	gui.StudsOffset = Vector3.new(0, 2.35, 0)
+	gui.StudsOffset = Vector3.new(0, 3.2, 0)
 	gui.AlwaysOnTop = false
 	gui.MaxDistance = KILLBOT_HEALTHBAR_MAX_DISTANCE
-	gui.Parent = bot
+	gui.Parent = botEntry.ball
 
 	local outer = Instance.new("Frame")
 	outer.Size = UDim2.fromScale(1, 1)
@@ -1197,7 +1511,7 @@ local function attachKillbotHealthBar(bot, lifespan)
 
 	local bornAt = os.clock()
 	task.spawn(function()
-		while bot.Parent do
+		while botEntry.model.Parent and not botEntry.destroying do
 			local elapsed = os.clock() - bornAt
 			local ratio = math.clamp(1 - (elapsed / lifespan), 0, 1)
 			fill.Size = UDim2.fromScale(ratio, 1)
@@ -1211,20 +1525,163 @@ local function attachKillbotHealthBar(bot, lifespan)
 			end
 
 			if ratio <= 0 then
-				local idx = table.find(botList, bot)
-				if idx then
-					table.remove(botList, idx)
-					player:SetAttribute("Killbots", #botList)
-				end
-				boom(bot.Position, 8)
-				playSound("KillbotExpire", bot.Position)
-				bot:Destroy()
+				selfDestructKillbot(botEntry)
 				return
 			end
 
 			task.wait(0.1)
 		end
 	end)
+end
+
+local function buildKillbotModel(anchorPos, lookDir, accentColor)
+	local model = Instance.new("Model")
+	model.Name = "Killbot"
+
+	local botScale = 0.86
+	local ballColor = accentColor:Lerp(Color3.fromRGB(165, 195, 168), 0.25)
+	local antennaColor = Color3.fromRGB(20, 36, 44)
+	local antennaTipColor = ballColor:Lerp(Color3.fromRGB(235, 245, 235), 0.35)
+	local jetpackColor = Color3.fromRGB(55, 58, 65)
+
+	-- Main spherical Killbot body
+	local ball = Instance.new("Part")
+	ball.Name = "KillbotBall"
+	ball.Shape = Enum.PartType.Ball
+	ball.Material = Enum.Material.SmoothPlastic
+	ball.Color = ballColor
+	ball.Size = Vector3.new(3.8, 3.8, 3.8) * botScale
+	ball.Anchored = true
+	ball.CanCollide = false
+	ball.CanQuery = true
+	ball.CanTouch = false
+	ball.CFrame = CFrame.lookAt(anchorPos, anchorPos + lookDir)
+	ball.Parent = model
+	model.PrimaryPart = ball
+
+	-- Invisible face part on the front (-Z) so the smile decal covers most of the face cleanly
+	local facePart = Instance.new("Part")
+	facePart.Name = "KillbotFacePlate"
+	facePart.Size = Vector3.new(3.1, 3.1, 0.15) * botScale
+	facePart.Transparency = 1
+	facePart.Anchored = true
+	facePart.CanCollide = false
+	facePart.CanQuery = false
+	facePart.CanTouch = false
+	facePart.Parent = model
+
+	local smileDecal = Instance.new("Decal")
+	smileDecal.Name = "KillbotSmile"
+	smileDecal.Texture = KILLBOT_FACE_DECAL
+	smileDecal.Face = Enum.NormalId.Front
+	smileDecal.Parent = facePart
+
+	local function makePart(name, size, shape, mat, col, localOffset, transparency, addWeldTexture)
+		local p = Instance.new("Part")
+		p.Name = name
+		p.Shape = shape or Enum.PartType.Block
+		p.Material = mat
+		p.Color = col
+		p.Size = size * botScale
+		p.Transparency = transparency or 0
+		p.Anchored = true
+		p.CanCollide = false
+		p.CanQuery = true
+		p.CanTouch = false
+		p.CFrame = ball.CFrame * localOffset
+		p.Parent = model
+
+		if addWeldTexture ~= false then
+			for _, face in Enum.NormalId:GetEnumItems() do
+				local texture = Instance.new("Texture")
+				texture.Face = face
+				texture.Texture = WELD_TEXTURE
+				texture.StudsPerTileU, texture.StudsPerTileV = 1, 1
+				texture.Parent = p
+			end
+		end
+
+		return {
+			part = p,
+			localOffset = localOffset,
+		}
+	end
+
+	-- Top antenna (matching reference position, without bottom orange bumps) + bigger rear jetpack
+	local attachedParts = {
+		{
+			part = facePart,
+			localOffset = CFrame.new(0, 0, -1.92 * botScale),
+		},
+		makePart(
+			"KillbotAntenna",
+			Vector3.new(0.45, 1.55, 0.45),
+			Enum.PartType.Block,
+			Enum.Material.SmoothPlastic,
+			antennaColor,
+			CFrame.new(0.55 * botScale, 2.15 * botScale, 0.52 * botScale)
+		),
+		makePart(
+			"KillbotAntennaTip",
+			Vector3.new(0.5, 0.42, 0.5),
+			Enum.PartType.Block,
+			Enum.Material.SmoothPlastic,
+			antennaTipColor,
+			CFrame.new(0.55 * botScale, 3.12 * botScale, 0.52 * botScale)
+		),
+		-- Square jetpack on the back (+Z)
+		makePart(
+			"KillbotTinyJetpack",
+			Vector3.new(1.45, 1.45, 0.95),
+			Enum.PartType.Block,
+			Enum.Material.Metal,
+			jetpackColor,
+			CFrame.new(0, -0.05 * botScale, 2.02 * botScale)
+		),
+	}
+
+	local entry = {
+		model = model,
+		ball = ball,
+		facePart = facePart,
+		attachedParts = attachedParts,
+		accentColor = accentColor,
+		destroying = false,
+	}
+
+	local function applyPose(baseCf)
+		ball.CFrame = baseCf
+		for _, item in attachedParts do
+			if item.part.Parent then
+				item.part.CFrame = baseCf * item.localOffset
+			end
+		end
+	end
+
+	entry.applyPose = applyPose
+	applyPose(ball.CFrame)
+
+	-- Constant flight thrust trail/smoke effect on the jetpack while alive
+	local updateThrust, destroyThrust = createJetpackThrustBeams(
+		ball,
+		Color3.fromRGB(255, 70, 30),
+		44,
+		{
+			Vector3.new(-0.36 * botScale, -0.78 * botScale, 2.02 * botScale),
+			Vector3.new(0.36 * botScale, -0.78 * botScale, 2.02 * botScale),
+		}
+	)
+	entry.destroyThrust = destroyThrust
+	entry.thrustConn = RunService.Heartbeat:Connect(function(dt)
+		if entry.destroying or not ball.Parent then
+			return
+		end
+		updateThrust(dt)
+	end)
+
+	model.Parent = killbotFolder
+
+	return entry
 end
 
 ---------------- ABILITIES
@@ -1288,75 +1745,124 @@ function abilities.Deploy()
 	end
 
 	if #botList >= MAX_KILLBOTS then
-		local oldest = table.remove(botList, 1)
-		boom(oldest.Position, 6)
-		playSound("KillbotExpire", oldest.Position)
-		oldest:Destroy()
+		local oldest = botList[1]
+		selfDestructKillbot(oldest)
 	end
 
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = { char, killbotFolder }
-	local start = root.Position + root.CFrame.LookVector * 4
+	local start = root.Position + root.CFrame.LookVector * 4.5
 	local ground = workspace:Raycast(start, Vector3.new(0, -100, 0), params)
 
-	local bot = Instance.new("Part")
-	bot.Name = "Killbot"
-	bot.Shape = Enum.PartType.Ball
-	bot.Size = Vector3.new(2.5, 2.5, 2.5)
 	botsMade += 1
-	bot.Color = KILLBOT_COLORS[(botsMade - 1) % #KILLBOT_COLORS + 1]
-	bot.Material = Enum.Material.Metal
-	bot.Anchored, bot.CanCollide, bot.CanQuery, bot.CanTouch = true, false, false, false
-	bot.Position = ground and ground.Position + Vector3.new(0, 4.5, 0) or start
+	local botColor = KILLBOT_COLORS[(botsMade - 1) % #KILLBOT_COLORS + 1]
+	local anchorPos = ground and ground.Position + Vector3.new(0, 5.4, 0) or start
+	local botEntry = buildKillbotModel(anchorPos, root.CFrame.LookVector, botColor)
 
-	for _, face in Enum.NormalId:GetEnumItems() do
-		local texture = Instance.new("Texture")
-		texture.Face = face
-		texture.Texture = WELD_TEXTURE
-		texture.StudsPerTileU, texture.StudsPerTileV = 1, 1
-		texture.Parent = bot
-	end
-
-	bot.Parent = killbotFolder
-	table.insert(botList, bot)
+	table.insert(botList, botEntry)
 	player:SetAttribute("Killbots", #botList)
-	attachKillbotHealthBar(bot, KILLBOT_LIFESPAN)
+	attachKillbotHealthBar(botEntry, KILLBOT_LIFESPAN)
 
-	TweenService:Create(
-		bot,
-		TweenInfo.new(1.2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
-		{ Position = bot.Position + Vector3.new(0, 1, 0) }
-	):Play()
-	playSound("SummonKillbot", bot)
+	spawnMuzzleSparks(anchorPos, Vector3.new(0, 1, 0), botColor)
+	playSound("SummonKillbot", botEntry.ball)
 
+	local currentBaseCf = botEntry.ball.CFrame
+
+	-- Stationary chunky step loop: stays where deployed, aims face toward nearby targets in steps
 	task.spawn(function()
-		while bot.Parent do
+		while botEntry.model.Parent and not botEntry.destroying do
+			local bobOffset = math.sin(os.clock() * 7) * 0.35
+			local stepPos = anchorPos + Vector3.new(0, bobOffset, 0)
+			local bestTarget = nil
+			local bestDist = 30
+			for _, model in workspace:GetChildren() do
+				local hum = model:FindFirstChildOfClass("Humanoid")
+				local otherRoot = getRootPart(model)
+				if model ~= player.Character and hum and hum.Health > 0 and otherRoot then
+					local d = (otherRoot.Position - stepPos).Magnitude
+					if d <= bestDist then
+						bestTarget = otherRoot
+						bestDist = d
+					end
+				end
+			end
+
+			if bestTarget and (bestTarget.Position - stepPos).Magnitude > 0.05 then
+				currentBaseCf = CFrame.lookAt(stepPos, bestTarget.Position)
+			else
+				currentBaseCf = CFrame.new(stepPos) * currentBaseCf.Rotation
+			end
+
+			botEntry.applyPose(currentBaseCf)
+			task.wait(KILLBOT_STEP_INTERVAL)
+		end
+	end)
+
+	-- Missile loop: points face directly at the target and fires a rocket
+	task.spawn(function()
+		while botEntry.model.Parent and not botEntry.destroying do
+			local stepPos = currentBaseCf.Position
 			local best, bestDistance = nil, 30
 			for _, model in workspace:GetChildren() do
 				local hum = model:FindFirstChildOfClass("Humanoid")
 				local otherRoot = getRootPart(model)
 				if model ~= player.Character and hum and hum.Health > 0 and otherRoot then
-					local distance = (otherRoot.Position - bot.Position).Magnitude
+					local distance = (otherRoot.Position - stepPos).Magnitude
 					if distance <= bestDistance then
 						best, bestDistance = otherRoot, distance
 					end
 				end
 			end
+
 			if best then
-				local direction = (best.Position - bot.Position).Unit
-				playSound("KillbotFire", bot)
+				local aimCf = CFrame.lookAt(stepPos, best.Position)
+				currentBaseCf = aimCf
+				botEntry.applyPose(currentBaseCf)
+
+				local direction = (best.Position - stepPos).Unit
+				playSound("KillbotFire", botEntry.ball)
 				local currentChar, _, currentRoot = body()
 				local returnSpot = currentRoot and currentRoot.CFrame
 				if currentChar then
-					fireRocket(bot.Position + direction * 2, direction, { killbotFolder, currentChar }, returnSpot, nil, bot.Color)
+					fireRocket(stepPos + direction * 2.2, direction, { botEntry.model, killbotFolder, currentChar }, returnSpot, nil, botEntry.accentColor)
 				end
-				task.wait(3)
+				task.wait(2.8)
 			else
 				task.wait(0.1)
 			end
 		end
 	end)
+end
+
+local function findClickedKillbotWithinRange(root: BasePart): any?
+	local camera = workspace.CurrentCamera
+	if not camera then return nil end
+
+	local screen = UserInputService:GetMouseLocation()
+	if UserInputService.PreferredInput == Enum.PreferredInput.Touch then
+		screen = camera.ViewportSize / 2
+	end
+
+	local ray = camera:ViewportPointToRay(screen.X, screen.Y)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Include
+	params.FilterDescendantsInstances = killbotFolder and { killbotFolder } or {}
+	params.RespectCanCollide = false
+
+	local hit = workspace:Raycast(ray.Origin, ray.Direction * 500, params)
+	if not hit or not hit.Instance then return nil end
+
+	for _, entry in botList do
+		if not entry.destroying and hit.Instance:IsDescendantOf(entry.model) then
+			local botPos = entry.ball.Parent and entry.ball.Position or entry.model:GetPivot().Position
+			if (botPos - root.Position).Magnitude <= KILLBOT_SELFDESTRUCT_RANGE then
+				return entry
+			end
+		end
+	end
+
+	return nil
 end
 
 function abilities.Detonate()
@@ -1382,7 +1888,10 @@ function abilities.Detonate()
 		return posY
 	end
 
+	local updateDetonateFx, destroyDetonateFx = createDetonateEffects(root, legOffset)
+
 	local function cleanupDetonate()
+		destroyDetonateFx()
 		stopDetonateAnimation()
 		if hum and hum.Parent then
 			hum.PlatformStand = prevPlatformStand
@@ -1423,6 +1932,7 @@ function abilities.Detonate()
 		root.CFrame = lockStartCf + sideOffset
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
+		updateDetonateFx(math.clamp(lockElapsed / totalDuration, 0, 1), os.clock())
 		RunService.Heartbeat:Wait()
 	end
 
@@ -1477,6 +1987,7 @@ function abilities.Detonate()
 		root.CFrame = CFrame.new(nextX, nextY, nextZ) * CFrame.Angles(0, yawAngle, 0)
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
+		updateDetonateFx(progress, os.clock())
 	end
 
 	if warning then
@@ -1489,6 +2000,10 @@ function abilities.Detonate()
 	endCinema()
 	shake(1.2, 0.35)
 	boom(center, 40)
+
+	local gPos, gMat, gCol = sampleGroundAt(center, { char, killbotFolder })
+	eruptGround(gPos, gMat, gCol, 20)
+	spawnMuzzleSparks(center, Vector3.new(0, 1, 0), Color3.fromRGB(255, 130, 30))
 
 	for _ = 1, 8 do
 		boom(center + Vector3.new(math.random(-18, 18), math.random(-3, 12), math.random(-18, 18)), 12)
@@ -1562,6 +2077,7 @@ function abilities.Propel(approvedSpot)
 	hum.PlatformStand = true
 	hum:ChangeState(Enum.HumanoidStateType.Physics)
 	playSound("PropelWindup", root)
+	spawnMuzzleSparks(root.Position - Vector3.new(0, 1.2, 0), Vector3.new(0, -1, 0), Color3.fromRGB(255, 105, 30))
 
 	local bodyVel = Instance.new("BodyVelocity")
 	bodyVel.MaxForce = Vector3.new(1e7, 1e7, 1e7)
@@ -1628,7 +2144,7 @@ function abilities.Propel(approvedSpot)
 
 	playSound("PropelCrash", root)
 	shake(0.25, 0.18)
-	eruptGround(groundPos, mat, color, PROPEL_RADIUS)
+	spawnPropelLandingEffects(groundPos, mat, color)
 
 	local targets = {}
 	for _, item in workspace:GetDescendants() do
@@ -1676,6 +2192,13 @@ local function triggerAbility(name)
 	local ability = abilities[name]
 	local _, _, root = body()
 	if not ability or not root or root.Anchored then return end
+	if name == "Eject" then
+		local clickedBot = findClickedKillbotWithinRange(root)
+		if clickedBot then
+			selfDestructKillbot(clickedBot)
+			return
+		end
+	end
 	if name == "Detonate" and (isDetonating or activeStrikes > 0 or isPropelling) then return end
 	if name == "Propel" then
 		if isPropelling or activeStrikes > 0 or isDetonating then return end
@@ -1765,8 +2288,8 @@ end, true, Enum.KeyCode.LeftShift)
 ContextActionService:SetTitle("Sprint", "Sprint")
 
 RunService.Heartbeat:Connect(function()
-	local _, hum, root = body()
-	if not hum or not isEnabled() then return end
+	local char, hum, root = body()
+	if not char or not hum or not isEnabled() then return end
 
 	if os.clock() < slowUntil then
 		hum.WalkSpeed = WALK_SPEED * 0.3
@@ -1778,6 +2301,14 @@ RunService.Heartbeat:Connect(function()
 		local horizSpeed = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z).Magnitude
 		local moving = hum.MoveDirection.Magnitude > 0.05 or horizSpeed > 1.5
 		setLocomotion(moving and "WalkRun" or "Idle")
+
+		local now = os.clock()
+		local free = not root.Anchored and flight == nil and activeStrikes == 0 and not isPropelling and not isDetonating
+		local dustInterval = sprinting and 0.08 or 0.16
+		if free and moving and math.abs(root.AssemblyLinearVelocity.Y) < 4 and (now - lastMoveDustAt) >= dustInterval then
+			lastMoveDustAt = now
+			spawnMovementDust(char, hum, root, sprinting)
+		end
 	end
 end)
 
