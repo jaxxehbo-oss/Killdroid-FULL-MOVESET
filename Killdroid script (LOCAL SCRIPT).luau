@@ -2425,3 +2425,177 @@ RunService.RenderStepped:Connect(function()
 		box.timer.Text = left > 0 and string.format("%.1f", left) or ""
 	end
 end)
+
+-- Killdroid Info & Controls GUI (Separate LocalScript)
+-- Place in: StarterPlayer > StarterPlayerScripts
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "KilldroidInfoGui"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = playerGui
+
+local expandedSize = UDim2.fromOffset(396, 86)
+local collapsedSize = UDim2.fromOffset(396, 22)
+
+-- Positioned right below the moveset bar (which sits at Y = 1, -90 with height 80)
+local panel = Instance.new("Frame")
+panel.Name = "MainPanel"
+panel.AnchorPoint = Vector2.new(0.5, 0)
+panel.Position = UDim2.new(0.5, 0, 1, -82)
+panel.Size = collapsedSize
+panel.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+panel.BackgroundTransparency = 0.08
+panel.BorderSizePixel = 0
+panel.Active = true
+panel.Parent = gui
+
+local panelCorner = Instance.new("UICorner")
+panelCorner.CornerRadius = UDim.new(0, 6)
+panelCorner.Parent = panel
+
+local panelStroke = Instance.new("UIStroke")
+panelStroke.Color = Color3.fromRGB(185, 25, 25)
+panelStroke.Thickness = 1.5
+panelStroke.Parent = panel
+
+-- Top drag bar + minimize toggle
+local header = Instance.new("Frame")
+header.Name = "Header"
+header.Size = UDim2.new(1, 0, 0, 22)
+header.BackgroundColor3 = Color3.fromRGB(18, 0, 0)
+header.BorderSizePixel = 0
+header.Active = true
+header.Parent = panel
+
+local headerCorner = Instance.new("UICorner")
+headerCorner.CornerRadius = UDim.new(0, 6)
+headerCorner.Parent = header
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Name = "TitleLabel"
+titleLabel.BackgroundTransparency = 1
+titleLabel.Position = UDim2.fromOffset(8, 0)
+titleLabel.Size = UDim2.new(1, -34, 1, 0)
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.Text = "Killdroid moveset: made by (ilikeruiningevents)"
+titleLabel.TextColor3 = Color3.fromRGB(255, 45, 45)
+titleLabel.TextSize = 12
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+titleLabel.Parent = header
+
+local minimizeBtn = Instance.new("TextButton")
+minimizeBtn.Name = "MinimizeButton"
+minimizeBtn.AnchorPoint = Vector2.new(1, 0.5)
+minimizeBtn.Position = UDim2.new(1, -4, 0.5, 0)
+minimizeBtn.Size = UDim2.fromOffset(18, 16)
+minimizeBtn.BackgroundColor3 = Color3.fromRGB(45, 0, 0)
+minimizeBtn.BorderSizePixel = 0
+minimizeBtn.Font = Enum.Font.GothamBold
+minimizeBtn.Text = "+"
+minimizeBtn.TextColor3 = Color3.fromRGB(255, 55, 55)
+minimizeBtn.TextSize = 14
+minimizeBtn.Parent = header
+
+local minCorner = Instance.new("UICorner")
+minCorner.CornerRadius = UDim.new(0, 4)
+minCorner.Parent = minimizeBtn
+
+-- Body container for controls and feature lines (starts hidden while minimized)
+local bodyFrame = Instance.new("Frame")
+bodyFrame.Name = "Body"
+bodyFrame.BackgroundTransparency = 1
+bodyFrame.Position = UDim2.fromOffset(8, 25)
+bodyFrame.Size = UDim2.new(1, -16, 1, -28)
+bodyFrame.Visible = false
+bodyFrame.Parent = panel
+
+local layout = Instance.new("UIListLayout")
+layout.FillDirection = Enum.FillDirection.Vertical
+layout.Padding = UDim.new(0, 3)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Parent = bodyFrame
+
+local controlsLabel = Instance.new("TextLabel")
+controlsLabel.Name = "ControlsLabel"
+controlsLabel.LayoutOrder = 1
+controlsLabel.BackgroundTransparency = 1
+controlsLabel.Size = UDim2.new(1, 0, 0, 30)
+controlsLabel.Font = Enum.Font.GothamSemibold
+controlsLabel.Text = "controls: shift - sprint m1 - eject q - flight r - detonate f - propel e - deploy"
+controlsLabel.TextColor3 = Color3.fromRGB(255, 45, 45)
+controlsLabel.TextSize = 12
+controlsLabel.TextWrapped = true
+controlsLabel.TextXAlignment = Enum.TextXAlignment.Left
+controlsLabel.TextYAlignment = Enum.TextYAlignment.Top
+controlsLabel.Parent = bodyFrame
+
+local featureLabel = Instance.new("TextLabel")
+featureLabel.Name = "FeatureLabel"
+featureLabel.LayoutOrder = 2
+featureLabel.BackgroundTransparency = 1
+featureLabel.Size = UDim2.new(1, 0, 0, 20)
+featureLabel.Font = Enum.Font.GothamSemibold
+featureLabel.Text = "feature: tap killbots from within 10 studs to destroy them"
+featureLabel.TextColor3 = Color3.fromRGB(255, 45, 45)
+featureLabel.TextSize = 12
+featureLabel.TextWrapped = true
+featureLabel.TextXAlignment = Enum.TextXAlignment.Left
+featureLabel.TextYAlignment = Enum.TextYAlignment.Top
+featureLabel.Parent = bodyFrame
+
+-- Minimize / expand behavior (starts minimized)
+local minimized = true
+
+minimizeBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	bodyFrame.Visible = not minimized
+	minimizeBtn.Text = minimized and "+" or "-"
+	panel.Size = minimized and collapsedSize or expandedSize
+end)
+
+-- Smooth dragging via mouse or touch on the header
+local dragging = false
+local dragInput = nil
+local dragStart = Vector2.zero
+local startPos = panel.Position
+
+header.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragInput = input
+		dragStart = Vector2.new(input.Position.X, input.Position.Y)
+		startPos = panel.Position
+
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+			end
+		end)
+	end
+end)
+
+header.InputChanged:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		dragInput = input
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if dragging and input == dragInput then
+		local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+		panel.Position = UDim2.new(
+			startPos.X.Scale,
+			startPos.X.Offset + delta.X,
+			startPos.Y.Scale,
+			startPos.Y.Offset + delta.Y
+		)
+	end
+end)
