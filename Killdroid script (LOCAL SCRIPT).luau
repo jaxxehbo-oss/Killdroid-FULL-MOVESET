@@ -2084,16 +2084,34 @@ function abilities.Propel(approvedSpot)
 	bodyVel.Velocity = Vector3.zero
 	bodyVel.Parent = root
 
+	local bodyGyro = Instance.new("BodyGyro")
+	bodyGyro.MaxTorque = Vector3.new(1e7, 1e7, 1e7)
+	bodyGyro.P = 1.2e5
+	bodyGyro.D = 600
+	bodyGyro.CFrame = root.CFrame
+	bodyGyro.Parent = root
+
 	local startPos = root.Position
 	local toTarget = targetSpot - startPos
 	local flatDiff = Vector3.new(toTarget.X, 0, toTarget.Z)
-	local arcHeight = math.clamp(flatDiff.Magnitude * 0.28 + 8, 8, 28)
-	local flightDuration = math.clamp(flatDiff.Magnitude / 78 + 0.25, 0.35, 0.85)
+	local arcHeight = math.clamp(flatDiff.Magnitude * 0.34 + 10, 10, 32)
+	local flightDuration = math.clamp(flatDiff.Magnitude / 78 + 0.25, 0.38, 0.88)
 
 	local updateThrust, destroyThrust = createJetpackThrustBeams(root, Color3.fromRGB(255, 85, 25), 95)
 
+	-- Lock a clean horizontal heading toward the target area
+	local targetHoriz = flatDiff.Magnitude > 0.05 and flatDiff.Unit
+		or Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+	if targetHoriz.Magnitude < 0.01 then
+		targetHoriz = Vector3.new(0, 0, -1)
+	else
+		targetHoriz = targetHoriz.Unit
+	end
+
 	local legs = getLegHeight(hum, root)
 	local elapsed = 0
+	local spinAngle = 0
+	local currentPitch = 0
 
 	while elapsed < flightDuration do
 		if not char.Parent or player.Character ~= char or hum.Health <= 0 or not root.Parent then
@@ -2107,12 +2125,35 @@ function abilities.Propel(approvedSpot)
 		local alpha = math.clamp(elapsed / flightDuration, 0, 1)
 		local smoothAlpha = alpha * alpha * (3 - 2 * alpha)
 		local arcLift = 4 * alpha * (1 - alpha) * arcHeight
-		local desiredPos = startPos:Lerp(targetSpot + Vector3.new(0, legs * 0.5, 0), smoothAlpha) + Vector3.new(0, arcLift, 0)
+		local landingGoal = targetSpot + Vector3.new(0, legs * 0.5, 0)
+		local desiredPos = startPos:Lerp(landingGoal, smoothAlpha) + Vector3.new(0, arcLift, 0)
 		local desiredVel = (desiredPos - root.Position) / math.max(dt, 0.008)
 		bodyVel.Velocity = bodyVel.Velocity:Lerp(desiredVel, math.clamp(dt * 18, 0, 1))
+
+		-- Refined tilt: leans forward immediately on launch (-32 deg), then pitches steep into the dive (-82 deg)
+		local diveAlpha = math.clamp((alpha - 0.12) / 0.88, 0, 1)
+		local easedDive = diveAlpha * diveAlpha * (3 - 2 * diveAlpha)
+		local desiredPitch = math.rad(-32) + math.rad(-50) * easedDive
+		currentPitch = currentPitch + (desiredPitch - currentPitch) * math.clamp(dt * 14, 0, 1)
+
+		-- Smoothly accelerating corkscrew spin around the tilted dive axis
+		local spinSpeed = math.rad(420 + (easedDive ^ 1.3) * 1400)
+		spinAngle += spinSpeed * dt
+
+		-- Align heading directly toward the travel direction and tilt forward/downward
+		local moveHoriz = Vector3.new(desiredVel.X, 0, desiredVel.Z)
+		if moveHoriz.Magnitude > 1 then
+			targetHoriz = targetHoriz:Lerp(moveHoriz.Unit, math.clamp(dt * 12, 0, 1)).Unit
+		end
+
+		local baseAimCf = CFrame.lookAt(Vector3.zero, targetHoriz) * CFrame.Angles(currentPitch, 0, 0)
+		bodyGyro.CFrame = baseAimCf * CFrame.Angles(0, spinAngle, 0)
 	end
 
 	destroyThrust()
+	if bodyGyro and bodyGyro.Parent then
+		bodyGyro:Destroy()
+	end
 	if bodyVel and bodyVel.Parent then
 		bodyVel.Velocity = Vector3.zero
 		bodyVel:Destroy()
@@ -2129,7 +2170,7 @@ function abilities.Propel(approvedSpot)
 	end
 
 	local groundPos, mat, color = sampleGroundAt(targetSpot, { char, killbotFolder })
-	local landingSpot = CFrame.new(groundPos + Vector3.new(0, legs + 0.15, 0)) * root.CFrame.Rotation
+	local landingSpot = CFrame.new(groundPos + Vector3.new(0, legs + 0.15, 0)) * CFrame.lookAt(Vector3.zero, targetHoriz)
 	root.AssemblyLinearVelocity = Vector3.zero
 	root.AssemblyAngularVelocity = Vector3.zero
 	char:PivotTo(landingSpot)
@@ -2423,179 +2464,5 @@ RunService.RenderStepped:Connect(function()
 		box.shade.Visible = left > 0
 		box.shade.Size = UDim2.fromScale(1, state and math.clamp(left / state[2], 0, 1) or 0)
 		box.timer.Text = left > 0 and string.format("%.1f", left) or ""
-	end
-end)
-
--- Killdroid Info & Controls GUI (Separate LocalScript)
--- Place in: StarterPlayer > StarterPlayerScripts
-
-local Players = game:GetService("Players")
-local UserInputService = game:GetService("UserInputService")
-
-local player = Players.LocalPlayer
-local playerGui = player:WaitForChild("PlayerGui")
-
-local gui = Instance.new("ScreenGui")
-gui.Name = "KilldroidInfoGui"
-gui.ResetOnSpawn = false
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.Parent = playerGui
-
-local expandedSize = UDim2.fromOffset(396, 86)
-local collapsedSize = UDim2.fromOffset(396, 22)
-
--- Positioned right below the moveset bar (which sits at Y = 1, -90 with height 80)
-local panel = Instance.new("Frame")
-panel.Name = "MainPanel"
-panel.AnchorPoint = Vector2.new(0.5, 0)
-panel.Position = UDim2.new(0.5, 0, 1, -82)
-panel.Size = collapsedSize
-panel.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-panel.BackgroundTransparency = 0.08
-panel.BorderSizePixel = 0
-panel.Active = true
-panel.Parent = gui
-
-local panelCorner = Instance.new("UICorner")
-panelCorner.CornerRadius = UDim.new(0, 6)
-panelCorner.Parent = panel
-
-local panelStroke = Instance.new("UIStroke")
-panelStroke.Color = Color3.fromRGB(185, 25, 25)
-panelStroke.Thickness = 1.5
-panelStroke.Parent = panel
-
--- Top drag bar + minimize toggle
-local header = Instance.new("Frame")
-header.Name = "Header"
-header.Size = UDim2.new(1, 0, 0, 22)
-header.BackgroundColor3 = Color3.fromRGB(18, 0, 0)
-header.BorderSizePixel = 0
-header.Active = true
-header.Parent = panel
-
-local headerCorner = Instance.new("UICorner")
-headerCorner.CornerRadius = UDim.new(0, 6)
-headerCorner.Parent = header
-
-local titleLabel = Instance.new("TextLabel")
-titleLabel.Name = "TitleLabel"
-titleLabel.BackgroundTransparency = 1
-titleLabel.Position = UDim2.fromOffset(8, 0)
-titleLabel.Size = UDim2.new(1, -34, 1, 0)
-titleLabel.Font = Enum.Font.GothamBold
-titleLabel.Text = "Killdroid moveset: made by (ilikeruiningevents)"
-titleLabel.TextColor3 = Color3.fromRGB(255, 45, 45)
-titleLabel.TextSize = 12
-titleLabel.TextXAlignment = Enum.TextXAlignment.Left
-titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
-titleLabel.Parent = header
-
-local minimizeBtn = Instance.new("TextButton")
-minimizeBtn.Name = "MinimizeButton"
-minimizeBtn.AnchorPoint = Vector2.new(1, 0.5)
-minimizeBtn.Position = UDim2.new(1, -4, 0.5, 0)
-minimizeBtn.Size = UDim2.fromOffset(18, 16)
-minimizeBtn.BackgroundColor3 = Color3.fromRGB(45, 0, 0)
-minimizeBtn.BorderSizePixel = 0
-minimizeBtn.Font = Enum.Font.GothamBold
-minimizeBtn.Text = "+"
-minimizeBtn.TextColor3 = Color3.fromRGB(255, 55, 55)
-minimizeBtn.TextSize = 14
-minimizeBtn.Parent = header
-
-local minCorner = Instance.new("UICorner")
-minCorner.CornerRadius = UDim.new(0, 4)
-minCorner.Parent = minimizeBtn
-
--- Body container for controls and feature lines (starts hidden while minimized)
-local bodyFrame = Instance.new("Frame")
-bodyFrame.Name = "Body"
-bodyFrame.BackgroundTransparency = 1
-bodyFrame.Position = UDim2.fromOffset(8, 25)
-bodyFrame.Size = UDim2.new(1, -16, 1, -28)
-bodyFrame.Visible = false
-bodyFrame.Parent = panel
-
-local layout = Instance.new("UIListLayout")
-layout.FillDirection = Enum.FillDirection.Vertical
-layout.Padding = UDim.new(0, 3)
-layout.SortOrder = Enum.SortOrder.LayoutOrder
-layout.Parent = bodyFrame
-
-local controlsLabel = Instance.new("TextLabel")
-controlsLabel.Name = "ControlsLabel"
-controlsLabel.LayoutOrder = 1
-controlsLabel.BackgroundTransparency = 1
-controlsLabel.Size = UDim2.new(1, 0, 0, 30)
-controlsLabel.Font = Enum.Font.GothamSemibold
-controlsLabel.Text = "controls: shift - sprint m1 - eject q - flight r - detonate f - propel e - deploy"
-controlsLabel.TextColor3 = Color3.fromRGB(255, 45, 45)
-controlsLabel.TextSize = 12
-controlsLabel.TextWrapped = true
-controlsLabel.TextXAlignment = Enum.TextXAlignment.Left
-controlsLabel.TextYAlignment = Enum.TextYAlignment.Top
-controlsLabel.Parent = bodyFrame
-
-local featureLabel = Instance.new("TextLabel")
-featureLabel.Name = "FeatureLabel"
-featureLabel.LayoutOrder = 2
-featureLabel.BackgroundTransparency = 1
-featureLabel.Size = UDim2.new(1, 0, 0, 20)
-featureLabel.Font = Enum.Font.GothamSemibold
-featureLabel.Text = "feature: tap killbots from within 10 studs to destroy them"
-featureLabel.TextColor3 = Color3.fromRGB(255, 45, 45)
-featureLabel.TextSize = 12
-featureLabel.TextWrapped = true
-featureLabel.TextXAlignment = Enum.TextXAlignment.Left
-featureLabel.TextYAlignment = Enum.TextYAlignment.Top
-featureLabel.Parent = bodyFrame
-
--- Minimize / expand behavior (starts minimized)
-local minimized = true
-
-minimizeBtn.MouseButton1Click:Connect(function()
-	minimized = not minimized
-	bodyFrame.Visible = not minimized
-	minimizeBtn.Text = minimized and "+" or "-"
-	panel.Size = minimized and collapsedSize or expandedSize
-end)
-
--- Smooth dragging via mouse or touch on the header
-local dragging = false
-local dragInput = nil
-local dragStart = Vector2.zero
-local startPos = panel.Position
-
-header.InputBegan:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-		dragging = true
-		dragInput = input
-		dragStart = Vector2.new(input.Position.X, input.Position.Y)
-		startPos = panel.Position
-
-		input.Changed:Connect(function()
-			if input.UserInputState == Enum.UserInputState.End then
-				dragging = false
-			end
-		end)
-	end
-end)
-
-header.InputChanged:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-		dragInput = input
-	end
-end)
-
-UserInputService.InputChanged:Connect(function(input)
-	if dragging and input == dragInput then
-		local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
-		panel.Position = UDim2.new(
-			startPos.X.Scale,
-			startPos.X.Offset + delta.X,
-			startPos.Y.Scale,
-			startPos.Y.Offset + delta.Y
-		)
 	end
 end)
